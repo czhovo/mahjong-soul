@@ -96,3 +96,89 @@ export function metricsText(m,telemetry){
   parts.push('役满机会：'+telemetry.selected_yakuman_names.map(name=>yakumanNames[name]??name).join('、'));
  return parts.join('；');
 }
+
+// Parse rich hidden engine diagnostics from stderr (opponent tenpai probabilities,
+// expected payouts, fold/noten references, candidate ukeire, forecast deal-in, etc.)
+// for WebUI deep-thinking display without polluting terminal logs.
+export function parseEngineInsights(stderr, response = '', original = response) {
+  const opponents = {};
+  const candidateUke = {};
+  let foldReference = null;
+  let notenDrawValue = null;
+  let readyReward = null;
+  let horizon = null;
+  let opponentsRefReady = null;
+  let selectedUke = null;
+  let forecastDealIn = null;
+  let winAfterRisk = null;
+  let winCompletionUtility = null;
+  let retained = null;
+
+  const targetAction = String(response ?? '').trim();
+  const [kind] = targetAction.split(/\s+/);
+  const matchesAction = action => action === targetAction || (['CHI', 'PENG'].includes(kind) && targetAction.split(/\s+/).length === 4 && typeof action === 'string' && action.startsWith(targetAction + ' '));
+
+  for (const line of String(stderr ?? '').split(/\r?\n/)) {
+    if (!line || line[0] !== '{') continue;
+    let q;
+    try { q = JSON.parse(line); } catch { continue; }
+    if (Number.isInteger(q.opponent_payout)) {
+      const seat = q.opponent_payout;
+      opponents[seat] = {
+        seat,
+        readyProb: probability(q.ready_probability),
+        meanPoints: Number.isFinite(q.public_mean) ? Math.round(q.public_mean) : (Number.isFinite(q.distribution_mean) ? Math.round(q.distribution_mean) : null),
+        expectedLoss: Number.isFinite(q.expected_loss_value) ? Math.round(q.expected_loss_value) : null,
+        riichi: q.riichi === true,
+      };
+    }
+    if (q.draw_value_breakdown === true) {
+      if (Number.isFinite(q.fold_reference)) foldReference = Number(q.fold_reference.toFixed(1));
+      if (Number.isFinite(q.noten_draw_value)) notenDrawValue = Number(q.noten_draw_value.toFixed(1));
+      if (Number.isFinite(q.ready_reward)) readyReward = Number(q.ready_reward.toFixed(1));
+      if (Number.isInteger(q.horizon)) horizon = q.horizon;
+      if (Array.isArray(q.opponents_reference_ready)) {
+        opponentsRefReady = q.opponents_reference_ready.map(v => probability(v));
+      }
+    }
+    if (typeof q.action === 'string' && Number.isInteger(q.uke)) {
+      candidateUke[q.action] = q.uke;
+    }
+    if (q.retention_decision === true && (q.final_action === original || (original === response && matchesAction(q.final_action)))) {
+      retained = q;
+    }
+  }
+
+  if (retained && Array.isArray(retained.candidates)) {
+    for (const c of retained.candidates) {
+      if (typeof c?.action === 'string' && Number.isInteger(c.uke)) {
+        candidateUke[c.action] = c.uke;
+      }
+    }
+    const sel = retained.candidates.find(c => (original !== response || c.selected === true) && matchesAction(c.action));
+    if (sel) {
+      if (Number.isInteger(sel.uke)) selectedUke = sel.uke;
+      if (probability(sel.forecast_deal_in) !== null) forecastDealIn = sel.forecast_deal_in;
+      if (probability(sel.win_after_current_risk) !== null) winAfterRisk = sel.win_after_current_risk;
+      if (Number.isFinite(sel.win_completion_utility)) winCompletionUtility = Number(sel.win_completion_utility.toFixed(1));
+    }
+  }
+
+  if (selectedUke === null && Number.isInteger(candidateUke[targetAction])) {
+    selectedUke = candidateUke[targetAction];
+  }
+
+  return {
+    opponents,
+    opponentsRefReady,
+    foldReference,
+    notenDrawValue,
+    readyReward,
+    horizon,
+    selectedUke,
+    forecastDealIn,
+    winAfterRisk,
+    winCompletionUtility,
+    candidateUke,
+  };
+}

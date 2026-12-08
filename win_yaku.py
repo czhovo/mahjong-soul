@@ -23,8 +23,14 @@ LIMIT.update(dict.fromkeys('纯正九莲宝灯 四暗刻单骑 国士无双十�
 
 def canonical(text):
     text=re.sub(r'[\s:：·・]','',text)
-    # OCR occasionally renders the single horizontal stroke as punctuation.
-    if re.fullmatch(r'[~～_—–-]+气通贯',text):return '一气通贯'
+    # OCR occasionally renders the single horizontal stroke '一' as punctuation
+    # and the square glyph '口' as '门'/'[□]'/'[凹]'.
+    if re.fullmatch(r'[~～_—–-]*一?[~～_—–-]*杯(?:口|门|\[?[□凹口]\]?)',text):return '一杯口'
+    if re.fullmatch(r'二杯(?:口|门|\[?[□凹口]\]?)',text):return '二杯口'
+    if re.fullmatch(r'[~～_—–-]+一?气通贯',text):return '一气通贯'
+    if re.fullmatch(r'[~～_—–-]+一?发',text):return '一发'
+    if re.fullmatch(r'混[~～_—–-]+色',text):return '混一色'
+    if re.fullmatch(r'清[~～_—–-]+色',text):return '清一色'
     if re.fullmatch(r'(役牌)?(门风|自风)牌?[东南西北]?',text):return '自风'
     if re.fullmatch(r'(役牌)?场风牌?[东南西北]?',text):return '场风'
     return re.sub(r'^役牌([白发中])$',r'\1',text)
@@ -80,11 +86,13 @@ def _strip(im,x,y,lo,hi):
     ys=np.rint(yc)[None,:].astype(int)+np.arange(-round(29*sy),round(29*sy)+1)[:,None]
     return im[ys,xs]
 
-def _line(mask):
+def _line(mask,scale=(1.0,1.0)):
+    sx,sy=scale
     ys,xs=np.nonzero(mask)
-    if len(xs)<12:return None
+    if len(xs)<max(1,round(12*sx*sy)):return None
     cut=mask[ys.min():ys.max()+1,xs.min():xs.max()+1]
-    return cv2.copyMakeBorder(255-cut,5,5,6,6,cv2.BORDER_CONSTANT,value=255)
+    py,px=max(2,round(5*sy)),max(2,round(6*sx))
+    return cv2.copyMakeBorder(255-cut,py,py,px,px,cv2.BORDER_CONSTANT,value=255)
 
 @lru_cache(maxsize=256)
 def _ocr(shape,data):
@@ -92,7 +100,12 @@ def _ocr(shape,data):
     result,_=_recognizer()(cv2.cvtColor(im,cv2.COLOR_GRAY2BGR),use_det=False,use_cls=False)
     if not result:return ''
     value,score=result[0]
-    return canonical(value) if score>=.70 else ''
+    norm=canonical(value)
+    if score>=.70:return norm
+    # Accept slightly lower OCR confidence (e.g. 0.62-0.68 on '一杯口') only when
+    # canonicalized text matches a known yaku name; format_yaku still verifies exact han sum.
+    if score>=.55 and (norm in REGULAR or norm in DORA or norm in LIMIT):return norm
+    return ''
 
 def _label(im,x,y):
     strip=_strip(im,x,y,-335,-30)
@@ -103,12 +116,12 @@ def _label(im,x,y):
     # parts of a neighbouring badge or character portrait on longer crops.
     cols=np.flatnonzero(mask.any(axis=0))
     if not len(cols):return ''
-    scale=(im.shape[1]-2)/1920
+    scale=(im.shape[1]-2)/1920;sy=(im.shape[0]-32)/1080
     groups=np.split(cols,np.where(np.diff(cols)>30*scale)[0]+1)
     center=strip.shape[1]-125*scale
     group=min(groups,key=lambda a:max(a[0]-center,center-a[-1],0))
     if min(abs(group[0]-center),abs(group[-1]-center))>85*scale and not group[0]<=center<=group[-1]:return ''
-    line=_line(mask[:,group[0]:group[-1]+1])
+    line=_line(mask[:,group[0]:group[-1]+1],(scale,sy))
     return _ocr(line.shape,line.tobytes()) if line is not None else ''
 
 def _badge(im,x,y):
@@ -117,11 +130,12 @@ def _badge(im,x,y):
     gold=cv2.inRange(hsv,(9,114,150),(43,255,255))
     return gold
 
-def _value(mask):
+def _value(mask,scale=(1.0,1.0)):
     # Numeric glyphs stand taller than the small 番 to their right.
+    sx,sy=scale
     _,labels,stats,_=cv2.connectedComponentsWithStats(mask)
     peaks=[(i,x,y,w,h) for i,(x,y,w,h,area) in enumerate(stats[1:],1)
-           if h>=mask.shape[0]*.55 and area>=15]
+           if h>=mask.shape[0]*.55 and area>=15*sx*sy]
     if not peaks:return None
     from win_value_vision import glyph
     digits=[]
@@ -135,6 +149,7 @@ def _value(mask):
 def read_yaku(im,totals):
     han=totals.get('han');multiple=totals.get('yakuman')
     if not han and not multiple:return ''
+    scale=((im.shape[1]-2)/1920,(im.shape[0]-32)/1080)
     rows=[]
     for x,y in SLOTS:
         mask=_badge(im,x,y)
@@ -146,6 +161,6 @@ def read_yaku(im,totals):
             rows.append((name,None))
         else:
             if name not in REGULAR and name not in DORA:return ''
-            value=_value(mask)
+            value=_value(mask,scale)
             rows.append((name,value))
     return format_yaku(rows,han,multiple)

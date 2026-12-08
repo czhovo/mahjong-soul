@@ -40,12 +40,14 @@ def retry_faces(entry, native, scale):
         if any(marker_matches_face(t,polygon) for t in entry['tiles']):continue
         points=(np.asarray(polygon)-[1,31])*[sx,sy]+[1,31]
         x,y,w,h=cv2.boundingRect(np.float32(points))
-        x=max(0,x-6);y=max(0,y-6)
-        sample=native[y:min(native.shape[0],y+h+12),x:min(native.shape[1],x+w+12)]
+        px_pad,py_pad=max(1,round(6*sx)),max(1,round(6*sy))
+        x0,y0=max(0,x-px_pad),max(0,y-py_pad)
+        x1,y1=min(native.shape[1],x+w+px_pad),min(native.shape[0],y+h+py_pad)
+        sample=native[y0:y1,x0:x1]
         if not sample.size:continue
         candidates=[]
-        for hit in decode_consensus(sample,color_image=native,offset=(x,y)):
-            original=np.asarray(hit['corners'],dtype=np.float32)+np.float32([x,y])
+        for hit in decode_consensus(sample,color_image=native,offset=(x0,y0),scale=scale):
+            original=np.asarray(hit['corners'],dtype=np.float32)+np.float32([x0,y0])
             corners=layout_points(original,native)
             tile={**hit,'corners':corners.tolist(),'center':corners.mean(axis=0).tolist()}
             if not marker_matches_face(tile,polygon):continue

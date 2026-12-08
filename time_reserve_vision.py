@@ -15,9 +15,9 @@ def plus_template():
 def yellow_one_template():
  return normalize(cv2.imread(str(Path(__file__).parent/'templates/timer-yellow-1.png'),cv2.IMREAD_GRAYSCALE))
 
-def read_digits(mask,minimum,allow_plus=False):
+def read_digits(mask,minimum,allow_plus=False,min_area=30):
  _,_,stats,_=cv2.connectedComponentsWithStats(mask)
- boxes=sorted(tuple(map(int,s[:4])) for s in stats[1:] if s[4]>=30 and s[3]>=minimum)
+ boxes=sorted(tuple(map(int,s[:4])) for s in stats[1:] if s[4]>=min_area and s[3]>=minimum)
  digits=[];errors=[]
  for index,(x,y,w,h) in enumerate(boxes):
   v=normalize(mask[y:y+h,x:x+w])
@@ -40,8 +40,9 @@ def read_time_reserve(image):
  x0,y0,x1,y1=BOX;roi=crop_native(image,(x0,y0,x1,y1))
  hsv=cv2.cvtColor(roi,cv2.COLOR_BGR2HSV)
  yellow=cv2.inRange(hsv,np.array([8,100,150]),np.array([40,255,255]))
- reserve,yellow_absent,yellow_scores=read_digits(yellow,18*scale_of(image)[1],True)
- action,white_absent,white_scores=read_digits(white(roi),30*scale_of(image)[1])
+ sx,sy=scale_of(image);min_area=30*sx*sy
+ reserve,yellow_absent,yellow_scores=read_digits(yellow,18*sy,True,min_area)
+ action,white_absent,white_scores=read_digits(white(roi),30*sy,False,min_area)
  # A lone yellow number is reserve; a lone white number means reserve
  # exhausted. Unreadable yellow pixels do not count as absence.
  exhausted=reserve is None and yellow_absent and action is not None

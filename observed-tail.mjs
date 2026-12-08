@@ -1,8 +1,39 @@
 import {riichiEvents} from './confirmed-riichi.mjs';
 import {roundIdentity} from './round-boundary.mjs';
+import {GAME} from './game-rules.mjs';
 const signature=f=>JSON.stringify(roundIdentity(f));
 const sameFace=(a,b)=>a?.tile===b?.tile&&a?.sideways===b?.sideways;
 const direct=t=>t&&!t.tracking&&t.color?.verified&&typeof t.sideways==='boolean';
+const allPositions=['self',...GAME.opponents];
+
+// Returns true if any other player's currently visible melds contain a CHI/PENG/GANG
+// (or upgraded BUGANG) claiming `oldTile` from `discardPos`, even if that call has not
+// yet been committed to `session.requests`. In that case, a new tile landing in the
+// same river slot is a fresh discard after the old tile was called away — NEVER an OCR error.
+export function tileClaimedInCurrentMelds(raw,r,discardPos,oldTile){
+ if(!raw||!r||!discardPos||!oldTile)return false;
+ const discardIdx=allPositions.indexOf(discardPos);
+ for(const owner of allPositions){
+  if(owner===discardPos)continue;
+  const band=owner==='self'?raw.own_melds:raw.opponent_melds?.[owner];
+  const groups=band?.groups;
+  if(!Array.isArray(groups)||!groups.length)continue;
+  const ownerIdx=allPositions.indexOf(owner);
+  for(const g of groups){
+   if(!['CHI','PENG','GANG','BUGANG'].includes(g?.kind))continue;
+   const calledTile=Number.isInteger(g.calledIndex)?g.tiles?.[g.calledIndex]:null;
+   const hasTile=calledTile===oldTile||(!calledTile&&Array.isArray(g.tiles)&&g.tiles.includes(oldTile));
+   if(!hasTile)continue;
+   if(g.fromRelative&&GAME.relativeOffset[g.fromRelative]!==undefined&&discardIdx>=0&&ownerIdx>=0){
+    const sourceIdx=(ownerIdx+GAME.relativeOffset[g.fromRelative])%GAME.players;
+    if(sourceIdx===discardIdx)return true;
+   }else{
+    return true;
+   }
+  }
+ }
+ return false;
+}
 // Map occupied slots back to their originating requests. A claimed discard
 // leaves its river; a bundled CHI/PENG also contributes the caller's discard.
 export function reviseOlderDiscard(marks,session,raw,conflicts){
@@ -25,6 +56,7 @@ export function reviseOlderDiscard(marks,session,raw,conflicts){
   if(pos==='self'||!region?.complete||region.rejected?.length||!row||c.previous===c.observed||c.previousSideways!==c.observedSideways)continue;
   const slot=c.slot,t=region.tiles[slot],old=row[slot];
   if(!direct(t)||t.tile!==c.observed||t.row*6+t.column!==slot||old?.tile!==c.previous||!['PLAY','LIZHI'].includes(old.kind))continue;
+  if(tileClaimedInCurrentMelds(raw,r,pos,old.tile))continue;
   if(row.length>region.tiles.length||!row.every((q,i)=>i===slot||q.tile===region.tiles[i].tile))continue;
   const key=JSON.stringify([r,pos,slot,old.index,old.tile,t.tile]);seen.add(key);
   if(!marks.has(key)){marks.set(key,raw.id);continue;}
@@ -55,6 +87,7 @@ export function reviseObservedTail(mark,session,raw){
  if(session.pending||!r||signature(raw)!==signature(frame)||session.requests.length!==index+1||session.requests[index]!==request||session.responses[index]!=='PASS'||
     !river?.complete||river.rejected?.length||river.tiles.length!==slot+1||!direct(t)||t.row*6+t.column!==slot||sameFace(t,old[slot])||
     !old.slice(0,slot).every((v,i)=>sameFace(v,river.tiles[i]))||
+    tileClaimedInCurrentMelds(raw,r,pos,old[slot]?.tile)||
     Object.keys(r.seats).some(p=>meldKey(frame,p)===null||meldKey(raw,p)!==meldKey(frame,p))){mark.proposal=null;return null;}
  const seat=r.seats[pos],state=riichiEvents([{state:`3 ${seat} ${t.sideways?'LIZHI':'PLAY'} ${t.tile}`}],session.requests.slice(0,index))[0].state;
  if(mark.proposal?.state!==state){mark.proposal={state,id:raw.id};return null;}

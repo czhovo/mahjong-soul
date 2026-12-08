@@ -27,12 +27,13 @@ export function hasActionButton(controls, kind) {
   return false;
 }
 
-export function missingControlsForValidact(validact, controls) {
+export function missingControlsForValidact(validact, controls, {skipKita = false} = {}) {
   const missing = [];
   const seen = new Set();
   for (const raw of String(validact ?? '').split(',')) {
     const kind = raw.trim().split(/\s+/)[0];
     if (!kind || !BUTTON_ACTIONS.has(kind) || seen.has(kind)) continue;
+    if (kind === 'KITA' && skipKita) continue;
     seen.add(kind);
     if (!hasActionButton(controls, kind)) missing.push(kind);
   }
@@ -128,6 +129,8 @@ export function resolveOwnDrawExecution(decision, windowControls, {
   hand = decision?.visibleHand ?? [],
   locked = false,
   draw = null,
+  autoKitaEnabled = false,
+  singleNorth = false,
 } = {}) {
   const requested = String(decision?.output?.response ?? '').trim();
   const parts = requested.split(/\s+/);
@@ -135,11 +138,22 @@ export function resolveOwnDrawExecution(decision, windowControls, {
   if (!BUTTON_ACTIONS.has(kind)) {
     return {mode: 'direct', requested};
   }
+  if (kind === 'KITA') {
+    if (autoKitaEnabled) {
+      return {mode: 'auto_kita_active', requested};
+    }
+    if (!singleNorth) {
+      return hasActionButton(windowControls, kind)
+        ? {mode: 'button', requested, controls: structuredClone(windowControls)}
+        : {mode: 'auto_kita_normal', requested};
+    }
+    if (hasActionButton(windowControls, kind)) {
+      return {mode: 'button', requested, controls: structuredClone(windowControls)};
+    }
+    return {mode: 'auto_kita', requested, reason: '单次拔北未识别到拔北按钮，退化为开启自动拔北'};
+  }
   if (hasActionButton(windowControls, kind)) {
     return {mode: 'button', requested, controls: structuredClone(windowControls)};
-  }
-  if (kind === 'KITA') {
-    return {mode: 'auto_kita', requested, reason: '整个决策窗口未识别到拔北按钮，转为自动拔北'};
   }
   const legalPlayTiles = legalPlayTilesFromValidact(validact, hand, {locked, draw});
   if (kind === 'LIZHI') {

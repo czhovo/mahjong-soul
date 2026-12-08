@@ -31,7 +31,8 @@ def sanma_east(image):
         if name=='w_sirendong':
             if candidate_box is None:return None
             x,y,w,h=candidate_box
-            ink=ink[max(0,y-8):y+h+8,max(0,x-8):x+w+8]
+            px,py=max(1,round(8*sx)),max(1,round(8*sy))
+            ink=ink[max(0,y-py):y+h+py,max(0,x-px):x+w+px]
         ref=mode_label(name);best[name]=(-1,None)
         for scale in np.arange(.45,1.11,.025):
             t=cv2.resize(ref,None,fx=float(scale)*sx,fy=float(scale)*sy)

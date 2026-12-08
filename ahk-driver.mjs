@@ -35,12 +35,16 @@ export class AhkDriver {
     const ready = this.wait(token, readyTimeout);
     const executable = this.options.executable ?? join(this.root, 'runtime/ahk-v2/AutoHotkey64.exe');
     const scriptPath = this.options.scriptPath ?? join(this.root, 'output.ahk');
+    const targetWindowId = Number.isSafeInteger(this.options.targetWindowId) && this.options.targetWindowId > 0
+      ? this.options.targetWindowId
+      : null;
     const args = this.options.args ?? [
       '/ErrorStdOut',
       scriptPath,
       '--worker',
       token,
       ...(virtual ? ['--virtual-pointer'] : []),
+      ...(targetWindowId ? ['--window', String(targetWindowId)] : []),
       ...(this.options.extraArgs ?? []),
     ];
     this.child = spawn(executable, args, {windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});

@@ -1,5 +1,6 @@
 import {GAME,remainingHands} from './game-rules.mjs';
 import {roundIdentity} from './round-boundary.mjs';
+import {frameScale} from './discard-target.mjs';
 // Preserve identities of already observed immutable river tiles when an overlay
 // hides a marker. This is temporal tracking, explicitly not fresh recognition.
 export class RiverObservationCache {
@@ -7,8 +8,12 @@ export class RiverObservationCache {
  conflicts(raw){
   const r=raw.round;
   if(!r?.seat_identity?.verified||JSON.stringify([r.wind,r.hand_number?.value,r.counters?.honba,r.seat_identity.seats])!==this.identity)return [];
+  const scale=frameScale(raw),nearTol=6*scale;
   return [...this.sources].flatMap(([position,source])=>(raw.rivers?.[position]?.tiles??[]).flatMap(t=>{
-   const old=source.rivers[position].tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<6);
+   const srcTiles=source.rivers[position].tiles;
+   const old=srcTiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol);
+   const claim=this.calledTails.get(position);
+   if(old&&claim&&claim.slot===srcTiles.length-1&&old===srcTiles.at(-1)&&claim.tile===old.tile)return [];
    return old&&(old.tile!==t.tile||old.sideways!==t.sideways)?[{position,slot:t.row*6+t.column,previous:old.tile,observed:t.tile,previousSideways:old.sideways,observedSideways:t.sideways}]:[];
   }));
  }
@@ -38,6 +43,7 @@ export class RiverObservationCache {
    }
    this.callGroups.set(owner,structuredClone(band.groups));
   }
+  const scale=frameScale(raw),nearTol=6*scale;
   let result=raw;
   for(const position of GAME.positions){
    let region=result.rivers?.[position];
@@ -53,7 +59,7 @@ export class RiverObservationCache {
    if(old&&region&&!canRemove&&(!source.meldSignature||unchangedMelds)){
     // Confirmed old identities are immutable at the same occupied location.
     // Keep a local disagreement rather than replacing the entire history.
-    const conflicts=region.tiles.map((t,i)=>({t,i,known:old.tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<6)}))
+    const conflicts=region.tiles.map((t,i)=>({t,i,known:old.tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol)}))
       .filter(({t,known})=>known&&(known.tile!==t.tile||known.sideways!==t.sideways));
     if(conflicts.length){
      if(result===raw)result=structuredClone(raw);
@@ -62,7 +68,7 @@ export class RiverObservationCache {
     }
    }
    if(old?.tiles.length&&region&&!region.complete&&source.meldSignature&&source.meldSignature===meldSignature(raw)){
-    const nearby=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<6;
+    const nearby=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
     const extra=region.tiles.filter(t=>!old.tiles.some(v=>nearby(t,v)));
     // Preserve known identities independently of completeness. Unchanged
     // melds do not prove that no new discard was missed.
@@ -75,18 +81,18 @@ export class RiverObservationCache {
      const axis=['self','opposite'].includes(physical)?0:1,sign=['opposite','right'].includes(physical)?-1:1;
      return sign*(t.center[axis]-previous.center[axis])>0;
     });
-    if(ordered&&(!extra.length||verifiedMarkerExtension(old,candidate))){
+    if(ordered&&(!extra.length||verifiedMarkerExtension(old,candidate,scale))){
      if(result===raw)result=structuredClone(raw);
      region=result.rivers[position];
      region.tiles=candidate.tiles.map(t=>{
       const fresh=region.tiles.find(v=>nearby(t,v)&&v.tile===t.tile);
       return fresh?{...fresh,row:t.row,column:t.column}:{...structuredClone(t),tracking:{source:source.id,reason:'confirmed river retained; all melds unchanged'}};
      });
-     region.complete=verifiedMarkerExtension(old,region);
+     region.complete=verifiedMarkerExtension(old,region,scale);
      region.completeness_source=region.complete?'confirmed-prefix-and-accounted-visible-tail':'known-prefix-only-tail-unverified';
     }
    }
-   if(old&&region&&!region.complete&&verifiedMarkerExtension(old,region)){
+   if(old&&region&&!region.complete&&verifiedMarkerExtension(old,region,scale)){
     if(result===raw)result=structuredClone(raw);
     region=result.rivers[position];region.complete=true;
     region.completeness_source='unchanged-prefix-and-contiguous-decoded-markers';
@@ -107,20 +113,21 @@ function meldSignature(frame){
  return groups.every(g=>g?.complete)?JSON.stringify(groups.map(g=>g.groups.map(m=>({kind:m.kind,tiles:m.tiles,calledIndex:m.calledIndex,fromRelative:m.fromRelative})))):null;
 }
 
-export function verifiedMarkerExtension(old,next){
+export function verifiedMarkerExtension(old,next,scale=1){
  if(!old.complete||!old.tiles.length||next.tiles.length<old.tiles.length)return false;
+ const nearTol=6*scale,pad=2*scale;
  // Failed reads at known occupied locations do not revoke past evidence.
  // A rejection at a new location still leaves the new event unresolved.
- if(next.rejected?.some(t=>!t.center||!old.tiles.some(v=>v.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<6)))return false;
+ if(next.rejected?.some(t=>!t.center||!old.tiles.some(v=>v.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol)))return false;
  // An undecoded occupied outline may be a NEW tail tile. Old history cannot
  // fill it. A non-growing prefix also needs direct outline coverage.
  const boxes=next.face_boxes;
- const inside=(t,b)=>t.center&&t.center[0]>=b[0]-2&&t.center[0]<=b[0]+b[2]+2&&t.center[1]>=b[1]-2&&t.center[1]<=b[1]+b[3]+2;
+ const inside=(t,b)=>t.center&&t.center[0]>=b[0]-pad&&t.center[0]<=b[0]+b[2]+pad&&t.center[1]>=b[1]-pad&&t.center[1]<=b[1]+b[3]+pad;
  if(Number.isInteger(next.face_count)&&next.face_count>next.tiles.length)return false;
  if(boxes?.some(b=>!next.tiles.some(t=>inside(t,b))))return false;
  if(next.tiles.length===old.tiles.length&&(!boxes?.length||boxes.some(b=>next.tiles.filter(t=>inside(t,b)).length!==1)))return false;
  const distance=(a,b)=>Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1]);
- if(old.tiles.some((t,i)=>t.tile!==next.tiles[i]?.tile||t.sideways!==next.tiles[i]?.sideways||distance(t,next.tiles[i])>6))return false;
+ if(old.tiles.some((t,i)=>t.tile!==next.tiles[i]?.tile||t.sideways!==next.tiles[i]?.sideways||distance(t,next.tiles[i])>nearTol))return false;
  // All new identities must be directly decoded, in consecutive row/column
  // slots, with normal spacing. A missing new marker cannot pass this check.
  const tiles=next.tiles;
@@ -164,7 +171,8 @@ export class MeldObservationCache {
   const kong=(a,b)=>a.kind==='PENG'&&['BUGANG','GANG'].includes(b.kind)&&
    a.fromRelative===b.fromRelative&&a.calledIndex===b.calledIndex&&b.tiles.length===4&&
    a.tiles.every(t=>norm(t)===norm(b.tiles[0]))&&b.tiles.every(t=>norm(t)===norm(a.tiles[0]));
-  const overlap=(a,b)=>a.centers?.some(c=>b.centers?.some(d=>Math.hypot(c[0]-d[0],c[1]-d[1])<12));
+  const meldOverlapTol=12*frameScale(raw);
+  const overlap=(a,b)=>a.centers?.some(c=>b.centers?.some(d=>Math.hypot(c[0]-d[0],c[1]-d[1])<meldOverlapTol));
   for(const p of GAME.positions){
    const group=p==='self'?raw.own_melds:raw.opponent_melds?.[p];
    const old=this.sources.get(p);
@@ -204,16 +212,18 @@ export class MeldObservationCache {
 export function trackOccludedRivers(previous,current){
  const a=previous.round,b=current.round;
  if(!a||!b||a.wind!==b.wind||a.hand_number?.value!==b.hand_number?.value||a.counters?.honba!==b.counters?.honba||JSON.stringify(a.seat_identity?.seats)!==JSON.stringify(b.seat_identity?.seats))return current;
+ const scale=frameScale(current?.clientHeight||current?.clientWidth||current?.state||current?.window||current?.height?current:previous);
+ const nearTol=6*scale,boxTol=3*scale,orderTol=4*scale;
  const out=structuredClone(current);let changed=false;
  for(const position of GAME.positions){
   const old=previous.rivers?.[position],next=out.rivers?.[position];
   if(old?.complete&&next&&!next.complete&&meldSignature(previous)&&meldSignature(previous)===meldSignature(current)){
-   const near=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<6;
+   const near=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
    const candidate={...next,tiles:[...old.tiles.map(t=>{
     const fresh=next.tiles.find(n=>near(n,t)&&n.tile===t.tile&&n.sideways===t.sideways);
     return fresh??{...t,tracking:{source:previous.id,reason:'confirmed history; current old face occluded'}};
    }),...next.tiles.filter(t=>!old.tiles.some(v=>near(t,v)))]};
-   if(verifiedMarkerExtension(old,candidate)){
+   if(verifiedMarkerExtension(old,candidate,scale)){
     next.tiles=candidate.tiles;next.complete=true;
     next.completeness_source='confirmed-history-and-current-new-events';
     changed=true;continue;
@@ -230,14 +240,14 @@ export function trackOccludedRivers(previous,current){
     if(known.length===1&&known[0].tile!==found[0].tile){valid=false;break;}
     if(found[0].tracking){
      const priorBox=known.length===1&&old.face_boxes?.find(v=>inside(known[0],v));
-     if(!priorBox||known[0].tracking||found[0].tracking.source!==previous.id||Math.abs(box[0]-priorBox[0])>3||Math.abs(box[1]-priorBox[1])>3||Math.abs(box[2]-priorBox[2])>3){valid=false;break;}
+     if(!priorBox||known[0].tracking||found[0].tracking.source!==previous.id||Math.abs(box[0]-priorBox[0])>boxTol||Math.abs(box[1]-priorBox[1])>boxTol||Math.abs(box[2]-priorBox[2])>boxTol){valid=false;break;}
      retained++;
     }
     continue;
    }
    if(known.length!==1||known[0].tracking){valid=false;break;}
    const priorBox=old.face_boxes?.find(v=>inside(known[0],v));
-   if(!priorBox||Math.abs(box[0]-priorBox[0])>3||Math.abs(box[1]-priorBox[1])>3||Math.abs(box[2]-priorBox[2])>3){valid=false;break;}
+   if(!priorBox||Math.abs(box[0]-priorBox[0])>boxTol||Math.abs(box[1]-priorBox[1])>boxTol||Math.abs(box[2]-priorBox[2])>boxTol){valid=false;break;}
    missing.push({...known[0],tracking:{source:previous.id,reason:'previously decoded tile at unchanged occupied river location'}});
   }
   if(!valid||!(missing.length+retained)||missing.length+next.tiles.length!==next.face_count)continue;
@@ -245,7 +255,7 @@ export function trackOccludedRivers(previous,current){
   // Restore established order, then append newly visible tiles in their
   // recognizer order. No newly obscured discard may be invented.
   const ordered=[];
-  for(const t of old.tiles){const match=candidates.find(v=>Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<4&&v.tile===t.tile);if(!match){valid=false;break;}ordered.push(match);}
+  for(const t of old.tiles){const match=candidates.find(v=>Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<orderTol&&v.tile===t.tile);if(!match){valid=false;break;}ordered.push(match);}
   if(!valid)continue;
   next.tiles=[...ordered,...candidates.filter(t=>!ordered.includes(t))];
   next.complete=true;next.temporally_tracked=missing.length+retained;changed=true;

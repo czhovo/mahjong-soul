@@ -14,7 +14,7 @@ export class NativeCapture {
   this.transientPath=transientPath;
   this.saveAllScreenshots=saveAllScreenshots;
   this.archiveDirectory=saveAllScreenshots?join(GAME.runtimeRoot??ROOT,'saved-debug-screenshots',new Date().toISOString().replaceAll(':','-')+'-'+randomUUID()):null;
-  this.window=window;this.requests=new Map();this.modalTextIds=new Set();
+  this.window=window;this.requests=new Map();this.modalTextIds=new Set();this.stalled=false;this.captureCount=0;
   this.ready=new Promise((resolve,reject)=>{this.resolveReady=resolve;this.rejectReady=reject;});this.ready.catch(()=>{});
   this.worker=spawn(python,['-u','-X','utf8',join(ROOT,'capture-worker.py')],{windowsHide:true,stdio:['pipe','pipe','pipe']});
   this.worker.stdout.setEncoding('utf8');
@@ -46,14 +46,17 @@ export class NativeCapture {
  async captureOnce(retryFocus=true,readReserve=false){
   await this.ready;if(this.error)throw this.error;
   const id=randomUUID(),path=this.archiveDirectory?join(this.archiveDirectory,id+'.mjc'):this.transientPath??join(GAME.runtimeRoot??ROOT,'test-evidence/native-archive',id+'.mjc');
+  const timeoutMs=this.captureCount===0?12000:8000;
   let result;
-  try{result=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.requests.delete(id);reject(Error('Native capture timeout'));},5000);this.requests.set(id,{resolve,reject,timer});this.worker.stdin.write(JSON.stringify({id,path,hwnd:this.window.id,readReserve,saveAllScreenshots:this.saveAllScreenshots})+'\n');});}
+  try{result=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.requests.delete(id);reject(Error('Native capture timeout'));},timeoutMs);this.requests.set(id,{resolve,reject,timer});this.worker.stdin.write(JSON.stringify({id,path,hwnd:this.window.id,readReserve,saveAllScreenshots:this.saveAllScreenshots})+'\n');});}
   catch(error){
    if(error.message==='Native capture timeout'){
     // A timed-out request may still block the single worker. Do not queue
     // more captures behind it; let the resident recreate capture and binding.
+    this.stalled=true;
     this.fail(Error('Capture worker stalled; rediscovery required'));
-    this.worker.kill();throw this.error;
+    try{this.worker.kill();}catch{}
+    throw this.error;
    }
    if(retryFocus&&/Bound game must (?:be foreground and not|not be) minimized/.test(error.message)){
     try{await focusGame(this.window);}catch{throw error;}
@@ -61,12 +64,23 @@ export class NativeCapture {
    }
    throw error;
   }
+  this.captureCount++;
   this.last=result;
   return {window:this.window,screenshots:[{id,width:result.width,height:result.height,path:result.path}],captureEvidence:result};
  }
  close(){
   if(this.closing)return this.closing;
-  if(this.worker.exitCode!==null)return Promise.resolve();
+  if(this.worker.exitCode!==null||this.worker.signalCode!==null)return Promise.resolve();
+  if(this.stalled||this.error){
+   // Worker was already terminated after stall/failure; settle cleanly so
+   // resident recovery can recreate capture instead of aborting the main loop.
+   this.closing=new Promise(resolve=>{
+    const timer=setTimeout(()=>{try{this.worker.kill('SIGKILL');}catch{}resolve();},800);
+    this.worker.once('exit',()=>{clearTimeout(timer);resolve();});
+    try{this.worker.kill();}catch{clearTimeout(timer);resolve();}
+   });
+   return this.closing;
+  }
   // EOF lets the capture worker flush queued debug screenshots before exit.
   this.closing=new Promise((resolve,reject)=>{
    const timer=setTimeout(()=>{this.worker.kill();reject(Error('Capture archive flush timed out; queued screenshots may be incomplete'));},10000);

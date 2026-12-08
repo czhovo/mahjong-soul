@@ -16,7 +16,7 @@ ART = {
     'RONG': 'op_hu', 'TSUMO': 'op_zimo', 'LIZHI': 'op_lizhi',
     'PASS': 'op_x', 'KYUSHU': 'op_liuju', 'KITA': 'op_babei',
 }
-ASSETS = Path(__file__).resolve().parent.parent / 'majsoul-interface/static-assets/extracted/controls'
+ASSETS = Path(__file__).resolve().parent / 'static-assets/extracted/controls'
 
 
 def colour_signature(pixels):

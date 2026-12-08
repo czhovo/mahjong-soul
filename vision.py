@@ -17,9 +17,9 @@ def load(path):
     return image
 
 def detect_hand(image, hand_right=1140):
-    h, w = image.shape[:2]
-    sx, sy = w / BASE[0], h / BASE[1]
-    x0, y0, x1, y1 = [round(v) for v in (145*sx, 645*sy, hand_right*sx, 797*sy)]
+    from native_layout import scale_of, pixel_box
+    sx, sy = scale_of(image)
+    x0, y0, x1, y1 = pixel_box(image, (145, 645, hand_right, 797))
     roi = image[y0:y1, x0:x1]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array([0, 0, 135]), np.array([179, 85, 255]))
@@ -60,9 +60,9 @@ def own_meld_faces(image, left=1080):
     This calibrated region covers the first own meld; more melds require a
     separately verified left boundary. Opponent perspective is not supported.
     """
-    h,w=image.shape[:2]
-    sx,sy=w/BASE[0],h/BASE[1]
-    x0,y0,x1,y1=map(round,(left*sx,680*sy,1320*sx,785*sy))
+    from native_layout import scale_of, pixel_box
+    sx,sy=scale_of(image)
+    x0,y0,x1,y1=pixel_box(image,(left,680,1320,785))
     roi=image[y0:y1,x0:x1]
     mask=cv2.inRange(cv2.cvtColor(roi,cv2.COLOR_BGR2HSV),np.array([0,0,135]),np.array([179,85,255]))
     contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)

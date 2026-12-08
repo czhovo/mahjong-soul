@@ -161,7 +161,7 @@ export function chainedCallSpan(decision,before,after,{checkpoints=[],publicStar
     const elapsed=a.remaining.value-wall;
     return present?n>elapsed:n<elapsed;
    }))continue;
-   const consumed=m.tiles.filter((_,k)=>k!==m.calledIndex),mask=used|(1<<j);
+   const supplied=m.tiles.filter((_,k)=>k!==m.calledIndex),mask=used|(1<<j);
    if(m.kind==='GANG'){
     // An open kong takes the source discard but has no bundled discard.
     // Its replacement draw belongs to the caller, not the next seat.
@@ -173,7 +173,7 @@ export function chainedCallSpan(decision,before,after,{checkpoints=[],publicStar
      afterDraw(m.actor,q,mask,n+1,drawn,k);
     }
    }else{
-    for(const out of candidates(m.actor,q,mask))discard(m.actor,out,q,mask,n,[...events,{state:`3 ${m.actor} ${m.kind} ${tile} ${consumed.join(' ')} ${out}`,validact:null}],k);
+    for(const out of candidates(m.actor,q,mask))discard(m.actor,out,q,mask,n,[...events,{state:`3 ${m.actor} ${m.kind} ${tile} ${supplied.join(' ')} ${out}`,validact:null}],k);
    }
   }
  }

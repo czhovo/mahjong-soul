@@ -1,5 +1,6 @@
-"""Read the local player's nameplate and compare whole labels in memory."""
+"""Read the local player's nameplate, compare glyphs, and OCR the account name in memory."""
 import base64
+import re
 import cv2
 import numpy as np
 from native_layout import crop_native,scale_of
@@ -7,6 +8,37 @@ from settlement_vision import white
 
 SOURCE={'table':(265,622,380,641),'lobby':(189,107,298,131)}
 WIN=(12,627,238,689)
+
+def sanitize_account_name(text):
+    if not text:return None
+    clean=re.sub(r'[\s\x00-\x1f<>:"/\\|?*\[\]_]+','',str(text)).strip()
+    if not clean:return None
+    return clean[:32]
+
+def recognize_nickname_text(mask):
+    """Run bundled RapidOCR on a white-on-black nameplate mask."""
+    if mask is None or mask.size==0:return None,0.0
+    try:
+        from win_yaku import _recognizer
+        h,w=mask.shape[:2]
+        if h<4 or w<4:return None,0.0
+        target_h=max(32,min(48,h*2 if h<24 else h))
+        scale=target_h/h
+        resized=cv2.resize(mask,(max(8,round(w*scale)),target_h),interpolation=cv2.INTER_CUBIC)
+        # Convert white-on-black mask to crisp dark-on-light text strip with border for OCR.
+        inv=255-resized
+        padded=cv2.copyMakeBorder(inv,8,8,12,12,cv2.BORDER_CONSTANT,value=255)
+        bgr=cv2.cvtColor(padded,cv2.COLOR_GRAY2BGR)
+        result,_=_recognizer()(bgr,use_det=False,use_cls=False)
+        if not result:return None,0.0
+        raw,score=result[0]
+        score=float(score)
+        if score<0.62:return None,score
+        cleaned=sanitize_account_name(raw)
+        if not cleaned:return None,score
+        return cleaned,score
+    except Exception:
+        return None,0.0
 
 def ink(image,box,kind):
     mask=white(crop_native(image,box))
@@ -56,8 +88,28 @@ def similarity(a,b):
     return score
 
 class Nickname:
-    def __init__(self):
+    def __init__(self,*,ocr_fn=None):
         self.refs={};self.candidates={};self.table_checked=False
+        self.text=None;self.text_source=None;self.text_score=0.0
+        self._ocr_fn=ocr_fn
+    def _ocr(self,mask):
+        fn=self._ocr_fn if self._ocr_fn is not None else recognize_nickname_text
+        return fn(mask)
+    def _update_text(self,mask,source):
+        text,score=self._ocr(mask)
+        if not text:return False
+        # Lobby nameplate has larger font than table nameplate; prefer lobby unless table is the only/much stronger source.
+        prefer=(
+            self.text is None
+            or source=='lobby'
+            or self.text_source!='lobby'
+            or score>self.text_score+0.12
+        )
+        if prefer:
+            changed=text!=self.text
+            self.text=text;self.text_source=source;self.text_score=float(score)
+            return changed
+        return False
     def observe(self,image,source,frame_id):
         if source=='table' and self.table_checked:return False
         m=ink(image,SOURCE[source],source)
@@ -67,19 +119,40 @@ class Nickname:
         self.candidates[source]=(frame_id,m)
         if previous is None or previous[0]==frame_id or similarity(previous[1],m)<.93:return False
         if source=='table':self.table_checked=True
-        if similarity(self.refs.get(source),m)>.94:return False
+        if similarity(self.refs.get(source),m)>.94:
+            if self.text is None:
+                return self._update_text(m,source)
+            return False
         # A new lobby account supersedes the previous table identity.
         if source=='lobby':
             self.table_checked=False;self.refs.pop('table',None);self.candidates.pop('table',None)
+            self.text=None;self.text_source=None;self.text_score=0.0
         elif 'lobby' in self.refs and similarity(self.refs['lobby'],m)<.75:
             self.refs.pop('lobby')
+            if self.text_source=='lobby':
+                self.text=None;self.text_source=None;self.text_score=0.0
         self.refs[source]=m
+        self._update_text(m,source)
         return True
     def score(self,image,box,kind):
         if not self.refs:return 0.
         m=ink(image,box,kind)
         return max(similarity(ref,m) for ref in self.refs.values())
     def pack(self):
-        return {k:base64.b64encode(cv2.imencode('.png',v)[1]).decode('ascii') for k,v in self.refs.items()}
+        payload={k:base64.b64encode(cv2.imencode('.png',v)[1]).decode('ascii') for k,v in self.refs.items()}
+        if self.text:
+            payload['text']=self.text
+            payload['textSource']=self.text_source
+            payload['textScore']=round(float(self.text_score),4)
+        return payload
     def restore(self,payload):
-        self.refs={k:cv2.imdecode(np.frombuffer(base64.b64decode(v),np.uint8),cv2.IMREAD_GRAYSCALE) for k,v in payload.items() if k in SOURCE}
+        if not isinstance(payload,dict):return
+        self.refs={k:cv2.imdecode(np.frombuffer(base64.b64decode(v),np.uint8),cv2.IMREAD_GRAYSCALE) for k,v in payload.items() if k in SOURCE and isinstance(v,str)}
+        restored_text=sanitize_account_name(payload.get('text'))
+        if restored_text:
+            self.text=restored_text
+            self.text_source=payload.get('textSource')
+            self.text_score=float(payload.get('textScore') or 0.0)
+        elif self.text is None and self.refs:
+            for src in ('lobby','table'):
+                if src in self.refs and self._update_text(self.refs[src],src):break

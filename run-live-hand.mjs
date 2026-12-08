@@ -1,4 +1,4 @@
-import {captureWithDecisionTimer} from './search-budget.mjs';
+import {captureWithDecisionTimer,isOwnDecisionFrame} from './search-budget.mjs';
 import {reconnectAdapter} from './hand-continuity.mjs';
 import {GAME,remainingHands} from './game-rules.mjs';
 import {saveStatus,flushEvidence,appendEvidence} from './background-evidence.mjs';
@@ -26,7 +26,8 @@ import {cleanupRuntime} from './runtime-cleanup.mjs';
 import {acquireProcessLock} from './process-lock.mjs';
 import {SettlementCollector,finalizePassiveSettlement} from './passive-settlement.mjs';
 import {tableScoreSettlement,snapshotPointContext} from './table-score-settlement.mjs';
-import {TerminalLog,actionName} from './terminal-log.mjs';
+import {TerminalLog,actionName,emitUiEvent,reactionTile} from './terminal-log.mjs';
+import {buildActionOffers,buildLiveTableSummary,analyzeHandProfile,buildThoughtMonologue} from './ui/live-analysis.mjs';
 import {waitHistory} from './wait-details.mjs';
 import {snapshotRecovery} from './snapshot-recovery.mjs';
 import {acquireStart} from './acquire-start.mjs';
@@ -77,7 +78,9 @@ export function validateResume(saved,frame){
 export async function runLiveHand(config){
  let continuing=config.runtime?.continuing;
  const handContinuity=config.runtime?.handContinuity;
- const terminal=continuing?.terminal??new TerminalLog();
+ const initialAccount=config.account??config.runtime?.adapter?.accountName??null;
+ const terminal=continuing?.terminal??new TerminalLog(undefined,{account:initialAccount});
+ if(initialAccount)terminal.setAccount(initialAccount,{announce:false});
  const kokushiRoute=continuing?.session?.kokushiRoute??new KokushiRoute();
  const directory=resolve(config.directory);
  await mkdir(directory,{recursive:true});
@@ -107,26 +110,57 @@ export async function runLiveHand(config){
   await decisionFocus.ready;
  }
  const settlements=continuing?.settlements??new SettlementCollector();
- let handWinInfo=null,lastObservedRemaining=null;
- const notifier=config.runtime?.notifier??config.notifier??new WindowsNotifier();
+ let handWinInfo=null,lastObservedRemaining=null,emittedOwnWinKey=null;
+ const emitOwnWinOnce=(winInfo,extra={})=>{
+  if(process.env.MAJSOUL_UI_TELEMETRY!=='1'||!winInfo)return;
+  const key=JSON.stringify([winInfo.han??null,winInfo.fu??null,winInfo.yaku??[],extra.delta??null,extra.roundLabel??null]);
+  if(emittedOwnWinKey===key)return;
+  emittedOwnWinKey=key;
+  emitUiEvent('own_win_celebration',{
+   han:winInfo.han??null,
+   fu:winInfo.fu??null,
+   yaku:Array.isArray(winInfo.yaku)?winInfo.yaku:[],
+   yakuman:winInfo.yakuman===true||(Number.isInteger(winInfo.han)&&winInfo.han>=13),
+   label:winInfo.label??null,
+   delta:Number.isFinite(extra.delta)?extra.delta:null,
+   roundLabel:extra.roundLabel??null,
+  });
+ };
+ const notifier=config.runtime?.notifier??config.notifier??new WindowsNotifier({blockedDelayMs:4000});
  notifier.setWindow(config.window);
+ const previousOnBlocked=notifier.onBlocked;
+ notifier.onBlocked=({reason,frame})=>{
+  const target=frame??adapter?.latest??pump?.rawFrame??null;
+  if(!target||typeof adapter?.saveMissedRecognitionScreenshot!=='function')return;
+  const savedTask=pump?.preserveMissedRecognitionFrame?.(target,reason);
+  if(savedTask)return;
+  Promise.resolve().then(async()=>{
+   try{
+    const saved=await adapter.saveMissedRecognitionScreenshot(target,{tag:'blocked',reason});
+    if(saved&&pump)await pump.record({kind:'blocked_screenshot_saved',frame:target.id,reason,screenshot:saved});
+   }catch{}
+  });
+ };
  const observeWinAndMatch=frame=>{
   const page=frame?.result_page;
-  if(page?.kind==='own-win-settlement')handWinInfo=mergeOwnWinInfo(handWinInfo,page);
+  if(page?.kind==='own-win-settlement'){
+   handWinInfo=mergeOwnWinInfo(handWinInfo,page);
+   emitOwnWinOnce(handWinInfo);
+  }
   if(typeof page?.screenshot==='string'){
    const winParsed=parseWinScreenshotInfo(page.screenshot);
-   if(winParsed)handWinInfo=mergeOwnWinInfo(handWinInfo,winParsed);
+   if(winParsed){handWinInfo=mergeOwnWinInfo(handWinInfo,winParsed);emitOwnWinOnce(handWinInfo);}
   }
   for(const p of page?.additional_screenshots??[]){
    const winParsed=parseWinScreenshotInfo(p);
-   if(winParsed)handWinInfo=mergeOwnWinInfo(handWinInfo,winParsed);
+   if(winParsed){handWinInfo=mergeOwnWinInfo(handWinInfo,winParsed);emitOwnWinOnce(handWinInfo);}
   }
   const rem=frame?.round?.remaining?.value;
   if(Number.isInteger(rem))lastObservedRemaining=rem;
   const matchResult=extractMatchResultInfo(frame);
   if(matchResult)notifier.notifyMatchEnded({matchResult,frame});
  };
- const status={pid:process.pid,startedAt:new Date().toISOString(),status:'initializing',actions:0};
+ const status={pid:process.pid,startedAt:new Date().toISOString(),status:'initializing',actions:0,...(terminal.account?{account:terminal.account}:{})};
  async function save(extra={}){
   Object.assign(status,extra,{updatedAt:new Date().toISOString()});
   saveStatus(join(directory,'status.json'),JSON.stringify(status,null,2));
@@ -140,6 +174,18 @@ export async function runLiveHand(config){
   adapter.naku=config.naku===true;
   adapter.kokushiRoute=kokushiRoute;
   adapter.onModalStatus=message=>terminal.line(message);
+  adapter.onAccountChanged=(name,info)=>{
+   terminal.setAccount(name);
+   notifier.setAccount?.(name);
+   status.account=name;
+   config.account=name;
+   config.runtime?.onAccountChanged?.(name,info);
+  };
+  if(adapter.accountName){
+   terminal.setAccount(adapter.accountName,{announce:false});
+   notifier.setAccount?.(adapter.accountName);
+   status.account=adapter.accountName;
+  }
   adapter.onRecognitionStatus=message=>terminal.line(message,false,'recovery');
   adapter.onCallWaitDetected=event=>terminal.callWaitConfirmed(event);
   adapter.onSavedScreenshot=message=>{
@@ -166,7 +212,7 @@ export async function runLiveHand(config){
    };
    let frame=await inspectButtons();
    frame=await resolveNineTerminals(frame,{inspect:inspectButtons,adapter,signal:config.signal,
-    report:message=>terminal.line(message),
+    report:message=>{terminal.printButtonNotice(true);terminal.line(message);},
     record:event=>appendEvidence(join(directory,'events.jsonl'),JSON.stringify({at:new Date().toISOString(),...event})+'\n','utf8')});
    const corrected=scoreRetry.observe(frame,session?.context??config.context,session?.requests??[]);
    if(corrected){
@@ -188,6 +234,12 @@ export async function runLiveHand(config){
    if(finalScores&&ctx?.scores){
     const roundKey=JSON.stringify([config.seats,ctx.hand_index,ctx.honba]);
     terminal.settlement(finalScores,ctx,roundKey);
+    const selfSeat=finalScores.seats?.self;
+    const selfDelta=Number.isInteger(selfSeat)&&Number.isInteger(finalScores.scores?.[selfSeat])&&Number.isInteger(ctx.scores?.[selfSeat])
+     ?finalScores.scores[selfSeat]-ctx.scores[selfSeat]:null;
+    if(handWinInfo||(selfDelta!==null&&selfDelta>=1000&&!finalScores.exhaustive)){
+     emitOwnWinOnce(handWinInfo??{label:'和了',yaku:[]},{delta:selfDelta,roundLabel:formatRoundLabel(ctx,config.wind??0)});
+    }
     notifier.notifyHandEnded({
      roundKey,
      roundLabel:formatRoundLabel(ctx,config.wind??0),
@@ -246,6 +298,41 @@ export async function runLiveHand(config){
    const decisionFrame=structuredClone(terminal.scoreFrame);
    if(args[0]?.state?.startsWith('2 '))terminal.publicEvent(args[0]);
    terminal.beforeButtonDecision(args[0]);
+   if(process.env.MAJSOUL_UI_TELEMETRY==='1'){
+    const reqEv=args[0]??{};
+    const visHand=Array.isArray(args[1])?args[1]:(decisionFrame?.hand?.tiles?.map(t=>t.tile)??[]);
+    const reqs=[...(session.requests??[]),reqEv];
+    const table=buildLiveTableSummary(reqs,{players:GAME.players,scores:session.context?.scores});
+    const selfMelds=table?.seats?.find(s=>s.isSelf)?.melds??decisionFrame?.own_melds?.groups??[];
+    const oppRiichi=(table?.seats??[]).filter(s=>!s.isSelf&&s.riichi).length;
+    // Preview decisionPolicy before emitting thinking_start so raw visibleActions (which
+    // optimistically includes LIZHI whenever closed) never shows a phantom LIZHI button!
+    let effectiveValidact=reqEv.validact??'';
+    try{
+     const preview=decisionPolicy(reqEv,session.context,session.seat,decisionFrame,reqs,visHand,kokushiRoute);
+     if(typeof preview?.request?.validact==='string')effectiveValidact=preview.request.validact;
+    }catch{}
+    const actionOffers=buildActionOffers({validact:effectiveValidact,controls:decisionFrame?.controls??null});
+    const offerTile=reqEv.state?.startsWith('3 ')?reactionTile(reqEv):null;
+    const reqDora=reqs.find(r=>typeof r?.doraIndicators==='string'&&r.doraIndicators.trim())?.doraIndicators.trim().split(/\s+/)??[];
+    const extraDora=reqs.map(r=>typeof r?.state==='string'?/^DORA\s+([WBTZ][0-9])/.exec(r.state.trim())?.[1]:null).filter(Boolean);
+    const frameDora=decisionFrame?.dora?.tiles?.map(t=>t.tile).filter(Boolean)??[];
+    const doraIndicators=session.currentDora?.length?session.currentDora:(reqDora.length?[...reqDora,...extraDora]:frameDora);
+    const handProfile=analyzeHandProfile(visHand,selfMelds,{
+     doraIndicators,
+     selfWind:session.seat,roundWind:table?.roundWind??null,sanma:GAME.sanma,
+    });
+    emitUiEvent('thinking_start',{
+     validact:effectiveValidact,
+     visibleHand:visHand,
+     drawnTile:draw??null,
+     offerTile,
+     actionOffers,
+     table,
+     handProfile,
+     monologue:buildThoughtMonologue({thinking:true,shanten:handProfile.shanten,opponentRiichiCount:oppRiichi,offerTile,actionOffers}),
+    });
+   }
    let decision;
    try{
     await focusForButtons({startingSearch:true});
@@ -267,7 +354,7 @@ export async function runLiveHand(config){
   }else if(config.openingFrame){
    before=config.openingFrame;
    kokushiRoute.observe(before);
-   adapter.searchBudget.beginHand(roundIdentity(before),before.time_reserve);
+   adapter.searchBudget.beginHand(roundIdentity(before),isOwnDecisionFrame(before)?before.time_reserve:null);
    for(const message of adapter.searchBudget.drain())terminal.budgetNotice(message);
    terminal.startRound(before);
    if(config.snapshot){session.context=config.context;session.restoreSnapshot(config.snapshot);}
@@ -275,8 +362,7 @@ export async function runLiveHand(config){
    pump=new LiveCycle(adapter,session,{before,decision:null,evidence:join(directory,'events.jsonl'),boundaryOptions:config.boundaryOptions});
    if(config.snapshot){
     terminal.takeover(before,session.context,config.snapshot.event);
-    const screenshot=await pump.preserveRebuildFrame(structuredClone(before),'从当前画面建立接续历史','initial_snapshot_recovery');
-    await pump.record({kind:'initial_snapshot_recovery',frame:before.id,assumptions:config.snapshot.assumptions,screenshot});
+    await pump.record({kind:'initial_snapshot_recovery',frame:before.id,assumptions:config.snapshot.assumptions,screenshot:null});
     pump.snapshotEvent=config.snapshot.event;pump.publicFrame=before;delete config.snapshot;
    }
    else {terminal.baseline(before,config.hand,session.context);showOpeningRiver(before);pump.opening={hand:config.hand,indicator:config.indicator};}
@@ -287,7 +373,8 @@ export async function runLiveHand(config){
    before=config.resume.before;first={decision:config.resume.decision};
    const after=await adapter.inspect({meld_count:before.hand.meld_count,phase:'auto'});
    proof=validateResume(config.resume,after);
-   adapter.searchBudget.beginHand(roundIdentity(after),after.time_reserve);
+   adapter.searchBudget.beginHand(roundIdentity(after),isOwnDecisionFrame(after)?after.time_reserve:null);
+   for(const message of adapter.searchBudget.drain())terminal.budgetNotice(message);
    terminal.startRound(after);
    session.seat=config.seats.self;session.context=first.decision.input.match_context;
    session.pending=first.decision;
@@ -300,7 +387,8 @@ export async function runLiveHand(config){
    session.observe({state:`3 ${seat} PLAY ${config.rivers[p][0]}`,validact:null});
    }
    before=await adapter.inspect({meld_count:0,phase:'auto'});validateOpening(config,before);
-   adapter.searchBudget.beginHand(roundIdentity(before),before.time_reserve);
+   adapter.searchBudget.beginHand(roundIdentity(before),isOwnDecisionFrame(before)?before.time_reserve:null);
+   for(const message of adapter.searchBudget.drain())terminal.budgetNotice(message);
    terminal.startRound(before);terminal.baseline(before,config.hand,session.context);showOpeningRiver(before);
    await save({status:'running',openingFrame:before.id,executableSha256:status.engine.sha256});
    const draw={state:`2 ${config.draw}`,validact:'PLAY'};
@@ -471,12 +559,16 @@ export async function runLiveHand(config){
       // current own action remains blocked, expose the actual failed check
       // instead of swallowing it until the whole acquisition window ends.
       const active=next.hand?.phase==='discard'||next.controls?.PASS||next.selection?.verified||next.call_choices?.verified;
-      if(!active){for(const retry of openingWaitReasons.values())if(!retry.reported)retry.frames=0;}
+      if(!active){for(const retry of openingWaitReasons.values())if(!retry.reported){retry.frames=0;retry.firstAt=null;}}
       else{
-       const reason=fallbackError.message,retry=openingWaitReasons.get(reason)??{frames:0,lastFrame:null,reported:false};
-       if(retry.lastFrame!==next.id){retry.frames++;retry.lastFrame=next.id;}
+       const now=performance.now();
+       const reason=fallbackError.message,retry=openingWaitReasons.get(reason)??{frames:0,firstAt:null,lastFrame:null,reported:false};
+       if(retry.lastFrame!==next.id){
+        if(retry.frames===0||retry.firstAt===null)retry.firstAt=now;
+        retry.frames++;retry.lastFrame=next.id;
+       }
        openingWaitReasons.set(reason,retry);
-       if(retry.frames>=2&&!retry.reported){
+       if(retry.frames>=3&&now-retry.firstAt>=2500&&!retry.reported){
         retry.reported=true;
         terminal.line(`未能接续新一局：${reason}`);
         await pump.record({kind:'next_opening_blocked',frame:next.id,reason,verifiedOpeningReason:openingError.message});
@@ -511,6 +603,7 @@ export async function runLiveHand(config){
   await save({status:'failed',error:error.message,pending:session?.pending?.output?.response??null});throw error;
  }
  finally{
+  notifier.onBlocked=previousOnBlocked;
   const handBack=(matchEnded||roundReset)&&config.runtime?.reuseAfterMatch===true&&!config.signal?.aborted;
   try{await cleanupRuntime([
    releaseDecisionFocus,

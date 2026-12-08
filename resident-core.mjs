@@ -55,10 +55,52 @@ export class ResidentStatusLog{
  }
  close(){clearInterval(this.timer);this.timer=null;}
 }
-export function selectGame(windows){
- // Both capture and output bind to the game HWND; foreground is irrelevant.
- // Output also requires exactly one game window, so never guess among several.
+export function selectGame(windows,targetWindowId=null){
+ // Both capture and output bind to the target game HWND; foreground is irrelevant.
+ if(Number.isSafeInteger(targetWindowId)&&targetWindowId>0){
+  const matched=windows.find(w=>w.id===targetWindowId);
+  return matched&&!matched.minimized?matched:null;
+ }
+ // Without an explicit selection, never guess among several windows.
  return windows.length===1&&!windows[0].minimized?windows[0]:null;
+}
+export async function promptSelectGameWindow(windows,{stdin=process.stdin,stdout=process.stdout,signal=null}={}){
+ if(!stdin||stdin.isTTY!==true||!Array.isArray(windows)||windows.length<2)return null;
+ const wasRaw=Boolean(stdin.isRaw);
+ if(typeof stdin.setRawMode==='function'&&wasRaw){try{stdin.setRawMode(false);}catch{}}
+ const lines=[
+  `检测到 ${windows.length} 个雀魂窗口，请输入编号选择目标窗口（1-${windows.length}）：`,
+  ...windows.map((w,i)=>`  [${i+1}] HWND=${w.id}  ${w.title||'雀魂'}  ${w.minimized?'（最小化）':w.foreground?'（前台）':'（后台）'}`),
+ ];
+ stdout.write(lines.join('\n')+'\n请选择窗口编号并回车: ');
+ return new Promise(resolveChoice=>{
+  let buf='';
+  const done=choice=>{
+   stdin.off?.('data',onData);
+   signal?.removeEventListener?.('abort',onAbort);
+   if(typeof stdin.setRawMode==='function'&&wasRaw){try{stdin.setRawMode(true);}catch{}}
+   resolveChoice(choice);
+  };
+  const onAbort=()=>done(null);
+  const onData=chunk=>{
+   const text=Buffer.isBuffer(chunk)?chunk.toString('utf8'):String(chunk??'');
+   if(text.includes('\x03')){done(null);return;}
+   buf+=text;
+   const nl=buf.search(/[\r\n]/);
+   if(nl<0)return;
+   const answer=buf.slice(0,nl).trim();
+   buf='';
+   const idx=Number(answer);
+   if(Number.isInteger(idx)&&idx>=1&&idx<=windows.length){
+    done(windows[idx-1]);
+   }else{
+    stdout.write(`输入无效，请输入 1-${windows.length} 之间的数字: `);
+   }
+  };
+  signal?.addEventListener?.('abort',onAbort,{once:true});
+  stdin.resume?.();
+  stdin.on('data',onData);
+ });
 }
 export function initialContext(r,scores){
  const advance=r.hand-1; // Four rounds per wind preserve the same modulo-four priority.
@@ -108,7 +150,8 @@ export function attachStopAfterMatchShortcut({stdin=process.stdin,onStopAfterMat
  if(!stdin||typeof stdin.on!=='function')return ()=>{};
  const isTty=stdin.isTTY===true;
  const canRaw=isTty&&typeof stdin.setRawMode==='function';
- if(!isTty&&stdin===process.stdin)return ()=>{};
+ const allowPipedControl=process.env.MAJSOUL_CONTROL_STDIN==='1';
+ if(!isTty&&!allowPipedControl&&stdin===process.stdin)return ()=>{};
  const wasRaw=Boolean(stdin.isRaw);
  const onData=chunk=>{
   const buf=Buffer.isBuffer(chunk)?chunk:Buffer.from(String(chunk),'utf8');
@@ -148,10 +191,17 @@ export async function runResident(options={}){
  const discover=services.discover??(()=>{if(!discovery||discovery.error){discovery?.close();discovery=new WindowDiscovery(options.python);}return discovery.discover();});
  const makeCapture=services.makeCapture??((w,p)=>new NativeCapture(w,{transientPath:p,saveAllScreenshots:options.saveAllScreenshots}));
  const adapterFactory=services.makeAdapter??((c,w)=>new ClientAdapter({get_window_state:()=>c.capture()},w));
- const makeAdapter=(c,w)=>{const adapter=adapterFactory(c,w);adapter.bindAbortSignal?.(signal);adapter.naku=options.naku===true;adapter.searchBudget=SearchBudget.forEngine(engine);adapter.onModalStatus=message=>log.line(message);adapter.onSavedScreenshot=message=>{const mr=extractMatchResultInfo(message);if(mr)notifier.notifyMatchEnded({matchResult:mr,frame:adapter.latest??null});log.line(message,false,'result');};return adapter;};
+ const makeAdapter=(c,w)=>{const adapter=adapterFactory(c,w);adapter.bindAbortSignal?.(signal);adapter.naku=options.naku===true;adapter.searchBudget=SearchBudget.forEngine(engine);adapter.onModalStatus=message=>log.line(message);adapter.onAccountChanged=name=>{onAccountRecognized(name);};adapter.onSavedScreenshot=message=>{const mr=extractMatchResultInfo(message);if(mr)notifier.notifyMatchEnded({matchResult:mr,frame:adapter.latest??null});log.line(message,false,'result');};attachBlockedCapture(adapter);return adapter;};
  const play=services.play??runLiveHand;
  const notifier=services.notifier??options.notifier??new WindowsNotifier();
  notifier.warmup?.();
+ const attachBlockedCapture=targetAdapter=>{
+  notifier.onBlocked=({reason,frame})=>{
+   const target=frame??targetAdapter?.latest??null;
+   if(!target||typeof targetAdapter?.saveMissedRecognitionScreenshot!=='function')return;
+   Promise.resolve().then(()=>targetAdapter.saveMissedRecognitionScreenshot(target,{tag:'blocked',reason})).catch(()=>{});
+  };
+ };
  const continuation=services.continuation??new MatchContinuation({allowRematch:autoRematch!==false,brief:options.briefPostMatch===true,onRecovery:(action,seconds=10)=>{
   const label={CONFIRM:'确认',REMATCH:'再来一场',REMATCH_CONFIRM:'确认再来一场',REMATCH_CANCEL:'取消再来一局',EXIT:'确认退出'}[action]??action;
   notifier.notifyRetryFailure({action,reason:`终局操作${seconds}秒未推进，已重试：${label}`,key:`retry:postmatch:${action}`});
@@ -179,18 +229,30 @@ export async function runResident(options={}){
  const fastStart=options.fastStart===true||options.singleMatch===true;
  const hasRoom=options.autoStart===true||options.briefPostMatch===true||options.goldRoom===true||options.jadeRoom===true||
   options.startupArgs?.some(a=>['-b','-s','-g','-t'].includes(a))===true;
- let capture,adapter,bound,stateWindowId,state=new WaitingState(options.initialScores),runNumber=0,foregroundId=null,matchCompleted=false,postMatchFlow=false,startupFailure=null;
+ let capture,adapter,bound,stateWindowId,state=new WaitingState(options.initialScores),runNumber=0,foregroundId=null,matchCompleted=false,postMatchFlow=false,startupFailure=null,operationChecked=fastStart;
+ let targetWindowId=Number.isSafeInteger(options.windowId)&&options.windowId>0?options.windowId:null;
+ let currentAccount=typeof options.account==='string'&&options.account.trim()?options.account.trim():null;
+ if(currentAccount){log.setAccount(currentAccount,{announce:false});notifier.setAccount?.(currentAccount);}
+ const onAccountRecognized=name=>{
+  const clean=typeof name==='string'&&name.trim()?name.trim():null;
+  if(!clean||clean===currentAccount)return;
+  currentAccount=clean;
+  log.setAccount(clean);
+  notifier.setAccount?.(clean);
+ };
+ const startup=new StartupChecks(base,engine);
  const statusLog=new ResidentStatusLog(log);
  let lastStatusEvidence=null;
  const status=async(message,extra={},waiting=true)=>{
   const group=message==='正在恢复雀魂窗口（不激活）'||message.startsWith('等待恢复：')?'window-recovery':null;
   statusLog.set(message,waiting,group);
-  const evidenceKey=JSON.stringify([message,extra.reason,extra.code]);
+  const acctExtra=currentAccount?{account:currentAccount}:{};
+  const evidenceKey=JSON.stringify([message,extra.reason,extra.code,currentAccount]);
   if(evidenceKey!==lastStatusEvidence){
    lastStatusEvidence=evidenceKey;
-   appendEvidence(join(base,'resident-events.jsonl'),JSON.stringify({at:new Date().toISOString(),pid:process.pid,message,...extra})+'\n');
+   appendEvidence(join(base,'resident-events.jsonl'),JSON.stringify({at:new Date().toISOString(),pid:process.pid,...acctExtra,message,...extra})+'\n');
   }
-  await writeFile(join(base,'status.json'),JSON.stringify({pid:process.pid,updatedAt:new Date().toISOString(),engine,message,...extra},null,2),'utf8');
+  await writeFile(join(base,'status.json'),JSON.stringify({pid:process.pid,updatedAt:new Date().toISOString(),engine,...acctExtra,message,...extra},null,2),'utf8');
  };
  const handContinuity=new HandContinuity();
  const entryProgress=new OpeningEntryProgress();
@@ -214,14 +276,29 @@ export async function runResident(options={}){
   while(!signal.aborted){
    const cycleStart=performance.now();
    try{
-    const windows=await discover(),window=selectGame(windows);
+    const windows=await discover();
+    let window=selectGame(windows,targetWindowId);
+    if(!window&&!targetWindowId&&windows.length>1){
+     const chooser=services.selectWindow??((options.stdin??process.stdin)?.isTTY===true?promptSelectGameWindow:null);
+     if(chooser){
+      const picked=await chooser(windows,{stdin:options.stdin??process.stdin,stdout:process.stdout,signal});
+      if(picked&&Number.isSafeInteger(picked.id)&&picked.id>0){
+       targetWindowId=picked.id;
+       await status(`已选择目标雀魂窗口：HWND ${picked.id}`,{windowId:picked.id},false);
+       window=selectGame(windows,targetWindowId);
+      }
+     }
+    }
     if(!window){
      foregroundId=null;
-     if(windows.length===1){
+     const targetMinimized=targetWindowId?windows.find(w=>w.id===targetWindowId&&w.minimized):(windows.length===1&&windows[0].minimized?windows[0]:null);
+     if(targetMinimized){
       await status('正在恢复雀魂窗口（不激活）');
       const focus=services.focus??(await import('./focus-game.mjs')).focusGame;
-      await focus(windows[0]);
-     }else await status(windows.length?'发现多个雀魂窗口，无法唯一确定目标':'等待雀魂窗口');
+      await focus(targetMinimized);
+     }else if(targetWindowId&&!windows.some(w=>w.id===targetWindowId)){
+      await status(`等待指定雀魂窗口（HWND ${targetWindowId}）`);
+     }else await status(windows.length>1?'发现多个雀魂窗口，请手动选择目标窗口（可使用 --window <HWND> 或在前端界面选择）':'等待雀魂窗口');
     }
     else{
      if(foregroundId!==window.id){foregroundId=window.id;await status('已连接雀魂窗口，正在识别局面');}
@@ -337,6 +414,7 @@ export async function runResident(options={}){
        entryProgress.reset();
        const round=roundIdentity(frame),directory=continuing?.directory??join(base,`${new Date().toISOString().replace(/[:.]/g,'-')}-${++runNumber}`);
        const config={...opening,window,directory,executable:engine.executable,naku:options.naku===true,
+        ...(currentAccount?{account:currentAccount}:{}),
         durationMs:options.durationMs??24*60*60*1000,maxActions:1000};
        await mkdir(directory,{recursive:true});await writeFile(join(directory,'config.json'),JSON.stringify(config,null,2),'utf8');
        await status('已接入本局，等待首个可操作时点',{directory},false);
@@ -344,9 +422,10 @@ export async function runResident(options={}){
        capture.transientPath=null;
        if(!continuing)notifier.resetMatch();
        notifier.setWindow(window);
-       const runtime={capture,adapter,continuing,handContinuity,notifier,enginePool,entryFrame:continuing?null:frame,reuseAfterMatch:true};capture=null;adapter=null;bound=null;
+       const runtime={capture,adapter,continuing,handContinuity,notifier,enginePool,onAccountChanged:onAccountRecognized,entryFrame:continuing?null:frame,reuseAfterMatch:true};capture=null;adapter=null;bound=null;
        runtime.adapter.beginMatchArchive=!continuing;runtime.adapter.restoreMatchArchive=null;runtime.adapter.lastMatchArchive=null;retainedMatchArchive=null;
-       let ended=false,abnormalEnd=false,roundReset=false,endReason=null,rediscover=false;
+       if(!continuing)runtime.adapter.beginMatchObservationLog?.(frame?.capturedAt);
+       let ended=false,abnormalEnd=false,roundReset=false,historyCorrupted=false,endReason=null,rediscover=false;
        try{
         const result=await play({...config,signal,runtime});
         ended=result.status==='match_ended';
@@ -371,6 +450,7 @@ export async function runResident(options={}){
        catch(error){
         if(error.code==='INPUT_HELPER_CONFLICT')throw error;
         rediscover=/rediscovery required|game restart required/.test(error.message);
+        historyCorrupted=/actual hand conflicts with public tiles|COMMITTED_PREFIX_CONFLICT|Bot discard absent from visible hand/i.test(error.message);
         if(/game restart required/.test(error.message)&&!signal.aborted){
          notifier.notifyBlocked({reason:'游戏画面连续60秒不变，正在自动重启雀魂',key:'blocked:restart-game'});
          await status('游戏画面连续60秒不变，正在重启雀魂',{directory});
@@ -379,12 +459,14 @@ export async function runResident(options={}){
          foregroundId=null;stateWindowId=null;
         }else await status(`正在恢复当前局面：${error.message}`,{directory});
        }
-       if(ended||roundReset)handContinuity.clear();
+       if(ended||roundReset||historyCorrupted)handContinuity.clear();
        if(runtime.postMatchReady){
         capture=runtime.capture;adapter=runtime.adapter;bound=window;
         adapter.bindAbortSignal?.(signal);
         adapter.onModalStatus=message=>log.line(message);
+        adapter.onAccountChanged=name=>{onAccountRecognized(name);};
         adapter.onSavedScreenshot=message=>{const mr=extractMatchResultInfo(message);if(mr)notifier.notifyMatchEnded({matchResult:mr,frame:adapter.latest??null});log.line(message,false,'result');};
+        attachBlockedCapture(adapter);
        }
        retainedMatchArchive=runtime.adapter?.lastMatchArchive??retainedMatchArchive;
        if(ended&&((abnormalEnd&&(stopAfterMatch||autoRematch===false))||(!stopAfterMatch&&autoRematch===false&&!options.finishResults))){matchCompleted=true;break;}
@@ -418,7 +500,7 @@ export async function runResident(options={}){
        await status(phase==='settlement'?'正在读取结算':state.round?'局面暂未识别清楚，继续识别当前局':'等待进入对局');
      }
     }
-   }catch(error){if(error.name==='AbortError'||signal.aborted)break;if(['STARTUP_CHECK_FAILED','NO_PROGRESS_LIMIT','INPUT_HELPER_CONFLICT'].includes(error.code)){notifier.notifyBlocked({reason:`运行中止：${error.message}`,key:`blocked:code:${error.code}`});throw error;}notifier.notifyBlocked({reason:`等待恢复：${error.message}`,key:`blocked:recover:${error.message}`});await status(`等待恢复：${error.message}`);await close();}
+   }catch(error){if(error.name==='AbortError'||signal.aborted)break;if(['STARTUP_CHECK_FAILED','NO_PROGRESS_LIMIT','INPUT_HELPER_CONFLICT'].includes(error.code)){notifier.notifyBlocked({reason:`运行中止：${error.message}`,key:`blocked:code:${error.code}`});throw error;}notifier.notifyBlocked({reason:`等待恢复：${error.message}`,key:`blocked:recover:${error.message}`});await status(`等待恢复：${error.message}`);try{await close();}catch{}}
    if(!signal.aborted)await delay(pollDelay(performance.now()-cycleStart,options.pollMs),null,{signal}).catch(e=>{if(e.name!=='AbortError')throw e;});
   }
  }catch(error){startupFailure=error;throw error;}finally{

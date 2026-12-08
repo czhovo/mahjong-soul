@@ -12,7 +12,7 @@ const slots=r=>new Map((r?.tiles??[]).flatMap((t,i)=>{
 // Display only; never feeds reconstructed requests into the bot session.
 export class VisibleEventLog {
  constructor(frame){this.reset(frame);}
- reset(frame){this.kitaCounts=Object.fromEntries(allPositions.map(p=>[p,frame?.kita?.[p]?.count]));this.doraRound=key(frame??{});this.indicators=frame?.dora?.complete&&!frame.dora.rejected?.length?frame.dora.tiles.map(t=>t.tile):null;this.callSources=new Map();this.callGroups={};for(const p of allPositions){const m=p==='self'?frame?.own_melds:frame?.opponent_melds?.[p];this.callGroups[p]=m?.complete?structuredClone(m.groups):null;}this.round=key(frame??{});this.players={};for(const p of allPositions){const r=frame?.rivers?.[p],m=p==='self'?frame?.own_melds:frame?.opponent_melds?.[p];this.players[p]={declared:!!r?.tiles?.some(t=>t.sideways),slots:slots(r),ready:!!r?.complete,groups:m?.complete?structuredClone(m.groups):null};}}
+ reset(frame){this.kitaCounts=Object.fromEntries(allPositions.map(p=>[p,frame?.kita?.[p]?.count]));this.pendingOpponentKita=new Map();this.doraRound=key(frame??{});this.indicators=frame?.dora?.complete&&!frame.dora.rejected?.length?frame.dora.tiles.map(t=>t.tile):null;this.callSources=new Map();this.pendingOpponentAngang=new Map();this.pendingOpponentPeng=new Map();this.callGroups={};for(const p of allPositions){const m=p==='self'?frame?.own_melds:frame?.opponent_melds?.[p];this.callGroups[p]=m?.complete?structuredClone(m.groups):null;}this.round=key(frame??{});this.players={};for(const p of allPositions){const r=frame?.rivers?.[p],m=p==='self'?frame?.own_melds:frame?.opponent_melds?.[p];this.players[p]={declared:!!r?.tiles?.some(t=>t.sideways),slots:slots(r),ready:!!r?.complete,groups:m?.complete?structuredClone(m.groups):null};}}
  observe(frame,{includeSelf=false}={}){
   if(!roundIdentity(frame))return [];
   if(this.round!==key(frame)){this.reset(frame);return [];}
@@ -46,13 +46,36 @@ export class VisibleEventLog {
    const emit=(kind,tiles=[])=>out.push({state:`3 ${seat} ${kind}${tiles.length?' '+tiles.join(' '):''}`,validact:null});
    if(GAME.sanma){
     const count=frame.kita?.[p]?.count,oldCount=this.kitaCounts[p];
-    if(Number.isInteger(count)&&count>=0&&count<=4&&(!Number.isInteger(oldCount)||count>oldCount)){
-     // Actual North extractions are public even before passive riichi:
-     // the client can perform them without a matching controller decision.
-     if(Number.isInteger(oldCount))for(let i=oldCount;i<count;i++){
-      emit('KITA',['Z4']);out.at(-1).kitaIndex=i;
+    if(Number.isInteger(count)&&count>=0&&count<=4){
+     if(!Number.isInteger(oldCount)){
+      this.kitaCounts[p]=count;
+      this.pendingOpponentKita.delete(p);
+     }else if(count>oldCount){
+      if(p!=='self'){
+       // 2-frame debounce for opponent kita count increments to suppress single-frame flicker.
+       const prevCand=this.pendingOpponentKita.get(p);
+       if(prevCand===undefined){
+        this.pendingOpponentKita.set(p,count);
+       }else{
+        const confirmed=Math.min(prevCand,count);
+        for(let i=oldCount;i<confirmed;i++){
+         emit('KITA',['Z4']);out.at(-1).kitaIndex=i;
+        }
+        this.kitaCounts[p]=confirmed;
+        if(count>confirmed)this.pendingOpponentKita.set(p,count);
+        else this.pendingOpponentKita.delete(p);
+       }
+      }else{
+       // Actual North extractions are public even before passive riichi:
+       // the client can perform them without a matching controller decision.
+       for(let i=oldCount;i<count;i++){
+        emit('KITA',['Z4']);out.at(-1).kitaIndex=i;
+       }
+       this.kitaCounts[p]=count;
+      }
+     }else{
+      this.pendingOpponentKita.delete(p);
      }
-     this.kitaCounts[p]=count;
     }
    }
    if(m?.complete&&!m.tracking){
@@ -69,11 +92,56 @@ export class VisibleEventLog {
     // New groups can be prepended. Never compare physical array indices or
     // roll the committed baseline back on missing/conflicting observations.
     if(compatible){
+     const inSettlement=!!(frame.settlement?.complete||frame.result_page?.kind==='own-win-settlement'||['settlement','match_end'].includes(frame.terminal_phase?.name));
+     const deferredSigs=new Set();
+     const seenPendingKeys=new Set();
+     const seenPendingPengKeys=new Set();
+     const hasNewDiscard=!!(old.ready&&r?.complete&&[...slots(r).keys()].some(n=>!old.slots.has(n)));
      if(old.groups&&publish){
       for(const g of upgrades)emit('BUGANG',[g.tiles[0]]);
-      for(const g of rest)if(['CHI','PENG','GANG','BUGANG','ANGANG'].includes(g.kind)){emit(g.kind,g.tiles);if(g.fromRelative&&Number.isInteger(g.calledIndex))Object.assign(out.at(-1),{fromRelative:g.fromRelative,calledTile:g.tiles[g.calledIndex]});}
+      for(const g of rest){
+       if(!['CHI','PENG','GANG','BUGANG','ANGANG'].includes(g.kind))continue;
+       if(g.kind==='ANGANG'&&p!=='self'){
+        if(inSettlement){deferredSigs.add(signature(g));continue;}
+        const pk=`${p}:${signature(g)}`;
+        seenPendingKeys.add(pk);
+        const streak=(this.pendingOpponentAngang.get(pk)??0)+1;
+        if(streak<2){
+         this.pendingOpponentAngang.set(pk,streak);
+         deferredSigs.add(signature(g));
+         continue;
+        }
+        this.pendingOpponentAngang.delete(pk);
+       }
+       if(g.kind==='PENG'&&p!=='self'){
+        // Open kong (GANG) animations briefly expose only 3 of the 4 tiles for ~200-250ms.
+        // Defer emitting an opponent PENG for ~320ms (or until they discard) so a GANG is
+        // never split into a false PENG followed by a false BUGANG.
+        const pk=`${p}:${signature(g)}`;
+        seenPendingPengKeys.add(pk);
+        const now=Number.isFinite(frame.capturedAt)?frame.capturedAt:null;
+        const st=this.pendingOpponentPeng.get(pk)??{frames:0,firstAt:now};
+        st.frames+=1;
+        const elapsed=now!==null&&st.firstAt!==null?now-st.firstAt:0;
+        const confirmed=hasNewDiscard||(st.frames>=3&&(now===null||elapsed>=320));
+        if(!confirmed){
+         this.pendingOpponentPeng.set(pk,st);
+         deferredSigs.add(signature(g));
+         continue;
+        }
+        this.pendingOpponentPeng.delete(pk);
+       }
+       emit(g.kind,g.tiles);
+       if(g.fromRelative&&Number.isInteger(g.calledIndex))Object.assign(out.at(-1),{fromRelative:g.fromRelative,calledTile:g.tiles[g.calledIndex]});
+      }
      }
-     old.groups=structuredClone(m.groups);
+     for(const pk of [...this.pendingOpponentAngang.keys()]){
+      if(pk.startsWith(`${p}:`)&&!seenPendingKeys.has(pk))this.pendingOpponentAngang.delete(pk);
+     }
+     for(const pk of [...this.pendingOpponentPeng.keys()]){
+      if(pk.startsWith(`${p}:`)&&!seenPendingPengKeys.has(pk))this.pendingOpponentPeng.delete(pk);
+     }
+     old.groups=structuredClone(deferredSigs.size?m.groups.filter(g=>!deferredSigs.has(signature(g))):m.groups);
     }
    }
    const current=slots(r);

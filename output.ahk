@@ -11,10 +11,12 @@
 if A_Args.Length && A_Args[1] = "--check"
     ExitApp 0
 if A_Args.Length && A_Args[1] = "--geometry" {
-    targets := WinGetList("ahk_exe Jantama_MahjongSoul.exe ahk_class UnityWndClass")
-    if targets.Length != 1
+    try {
+        targetHwnd := ResolveTargetGameWindow()
+    } catch {
         ExitApp 2
-    WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " targets[1]
+    }
+    WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " targetHwnd
     FileAppend cx "`t" cy "`t" cw "`t" ch "`n", "*", "UTF-8"
     ExitApp 0
 }
@@ -142,10 +144,7 @@ HandleRequestLine(rawLine) {
         }
         if action != "retry_click" && action != "click" && action != "ui_click" && action != "double_click_500" && action != "startup_focus" && action != "modal_confirm" && !paired
             throw Error("unsupported_action")
-        windows := WinGetList("ahk_exe Jantama_MahjongSoul.exe ahk_class UnityWndClass")
-        if windows.Length != 1
-            throw Error("target_window_not_unique")
-        hwnd := windows[1]
+        hwnd := ResolveTargetGameWindow()
         needsSilentActivate := paired || action = "click" || action = "ui_click" || action = "modal_confirm" || action = "retry_click" || action = "double_click_500"
         if action = "startup_focus" {
             if hwnd != Number(fields[3]) || Number(fields[4]) != 0 || Number(fields[6]) != 0 || Number(fields[7]) != 0

@@ -1,6 +1,35 @@
 ; Direct client-coordinate input only: no activation and no physical cursor movement.
 VirtualPointerEnabled() {
-    return A_Args.Length >= 3 && A_Args[3] = "--virtual-pointer"
+    for arg in A_Args {
+        if arg = "--virtual-pointer"
+            return true
+    }
+    return false
+}
+
+TargetWindowArg() {
+    for i, arg in A_Args {
+        if arg = "--window" && i < A_Args.Length && RegExMatch(A_Args[i + 1], "^\d+$")
+            return Number(A_Args[i + 1])
+        if SubStr(arg, 1, 9) = "--window=" && RegExMatch(SubStr(arg, 10), "^\d+$")
+            return Number(SubStr(arg, 10))
+    }
+    return 0
+}
+
+ResolveTargetGameWindow() {
+    windows := WinGetList("ahk_exe Jantama_MahjongSoul.exe ahk_class UnityWndClass")
+    target := TargetWindowArg()
+    if target > 0 {
+        for w in windows {
+            if w = target
+                return w
+        }
+        throw Error("target_window_not_found")
+    }
+    if windows.Length != 1
+        throw Error("target_window_not_unique")
+    return windows[1]
 }
 
 VirtualPointerCommand(mode, hwnd, x := 0, y := 0) {
@@ -36,11 +65,9 @@ VirtualPointerHelper() {
 PrepareVirtualPointer() {
     if !VirtualPointerEnabled()
         return
-    windows := WinGetList("ahk_exe Jantama_MahjongSoul.exe ahk_class UnityWndClass")
-    if windows.Length != 1
-        throw Error("target_window_not_unique")
-    VirtualPointerCommand("--prepare", windows[1])
-    ConnectVirtualPointer(windows[1])
+    hwnd := ResolveTargetGameWindow()
+    VirtualPointerCommand("--prepare", hwnd)
+    ConnectVirtualPointer(hwnd)
 }
 
 ; Retain the mapping and writer mutex for the lifetime of this AHK worker:

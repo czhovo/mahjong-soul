@@ -14,17 +14,19 @@ export function observedOwnKitaDiscard(pending,after){
     !roundIdentity(before)||JSON.stringify(roundIdentity(before))!==JSON.stringify(roundIdentity(after)))return null;
  const oldCount=before.kita?.self?.count,stock=after.kita?.self;
  const n=stock?.count-oldCount;
- if(!Number.isInteger(oldCount)||!Number.isInteger(n)||n<1||n>4||!confirmedNorthStock(stock))return null;
- for(const p of GAME.positions){
-  const a=p==='self'?before.own_melds:before.opponent_melds?.[p];
-  const b=p==='self'?after.own_melds:after.opponent_melds?.[p];
-  if(!a?.complete||!b?.complete||JSON.stringify(canonicalMelds(before,p,a))!==JSON.stringify(canonicalMelds(after,p,b)))return null;
- }
+ if(!Number.isInteger(oldCount)||!Number.isInteger(n)||n<1||n>4)return null;
+ // 仅要求自家副露一致；对手在自家拔北弃牌后的碰/杠或动画不完整不应阻塞自家拔北弃牌恢复，
+ // 因为返回的 baseline 保留了 before 时刻的对手状态，后续 stepOnce 会正常增量衔接对手事件。
+ const beforeOwnMelds=before.own_melds,afterOwnMelds=after.own_melds;
+ if(!beforeOwnMelds?.complete||!afterOwnMelds?.complete||
+    JSON.stringify(canonicalMelds(before,'self',beforeOwnMelds))!==JSON.stringify(canonicalMelds(after,'self',afterOwnMelds)))return null;
  const a=before.rivers?.self,b=after.rivers?.self;
- if(!a?.complete||!b?.complete||b.tiles.length!==a.tiles.length+1||
-    a.tiles.some((t,i)=>t.tile!==b.tiles[i].tile||t.sideways!==b.tiles[i].sideways))return null;
+ if(!a?.complete||!b?.tiles||b.tiles.length!==a.tiles.length+1||
+    a.tiles.some((t,i)=>t.tile!==b.tiles[i]?.tile||t.sideways!==b.tiles[i]?.sideways))return null;
  const discarded=b.tiles.at(-1);
  if(discarded.sideways!==false||!discarded.color?.verified||discarded.tracking)return null;
+ // 若北风槽暂未达到 confirmedNorthStock，仅当自家牌河完整且手牌差集严格匹配时放行。
+ if(!confirmedNorthStock(stock)&&!b.complete)return null;
  const base=after.hand.tiles.slice(),waiting=13-3*after.own_melds.groups.length;
  if(base.length===waiting+1){
   if(!hasSeparatedDraw(base,{priorTiles:before.hand?.tiles}))return null;

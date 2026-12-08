@@ -1,8 +1,49 @@
 import {open,readFile,unlink} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 
-export async function acquireProcessLock(path,contents,{isAlive=pid=>{
- try{process.kill(pid,0);return true;}catch(error){if(error.code==='ESRCH')return false;throw error;}
-}}={}){
+const execFileAsync=promisify(execFile);
+
+async function inspectWindowsProcess(pid){
+ try{
+  const {stdout}=await execFileAsync('powershell.exe',[
+   '-NoProfile','-NonInteractive','-Command',
+   `$p=Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if($p){@{name=$p.Name;cmd=$p.CommandLine}|ConvertTo-Json -Compress}`,
+  ],{timeout:3000,windowsHide:true});
+  const text=String(stdout??'').trim();
+  if(!text)return {exists:false};
+  const info=JSON.parse(text);
+  return {exists:true,name:String(info.name??''),cmd:String(info.cmd??'')};
+ }catch{
+  return null;
+ }
+}
+
+export function isMatchingOwnerProcess(info){
+ if(!info)return true; // Unknown/failed inspection: stay conservative.
+ if(!info.exists)return false;
+ if(!/^node(\.exe)?$/i.test(info.name))return false;
+ if(!info.cmd)return true;
+ return /(majsoul-interface|tingyuan-interface|resident|tingfeng)/i.test(info.cmd);
+}
+
+async function defaultIsAlive(pid){
+ let exists=false;
+ try{process.kill(pid,0);exists=true;}
+ catch(error){
+  if(error.code==='ESRCH')return false;
+  if(error.code==='EPERM')exists=true;
+  else throw error;
+ }
+ if(!exists)return false;
+ if(process.platform==='win32'){
+  const info=await inspectWindowsProcess(pid);
+  return isMatchingOwnerProcess(info);
+ }
+ return true;
+}
+
+export async function acquireProcessLock(path,contents,{isAlive=defaultIsAlive}={}){
  for(let attempt=0;attempt<3;attempt++){
   let handle;
   try{handle=await open(path,'wx');}

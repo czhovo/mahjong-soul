@@ -8,7 +8,7 @@ import {annotateDiscardRequests} from './discard-evidence.mjs';
 import {appendEvidence} from './background-evidence.mjs';
 import {verifyEngineBuild} from './engine-builds.mjs';
 import {initialLedger,applyPublicEvent,assertVisibleHand} from './hand-ledger.mjs';
-import {decisionMetrics} from './decision-metrics.mjs';
+import {decisionMetrics,parseEngineInsights} from './decision-metrics.mjs';
 import {missingOpenKongs,currentIndicators} from './verified-public-input.mjs';
 import {snapshotRecovery} from './snapshot-recovery.mjs';
 
@@ -214,7 +214,7 @@ export class TingfengSession {
     if(this.opponentHandConstraints?.schema===2)
       input.opponent_hand_constraints=structuredClone(this.opponentHandConstraints);
     const started=Date.now();
-    let metrics,telemetry,callSearch;
+    let metrics,telemetry,callSearch,insights;
     input.call_search={schema:1,id:randomUUID(),mode:"continue_after_call"};
     const searchSeconds=this.searchBudget?.seconds??this.verifiedBudgetEngine?.searchSeconds??5.5;
     let executable=this.executable;
@@ -260,6 +260,7 @@ export class TingfengSession {
       callSearch=response===original?result.callSearch:null;
       telemetry=result.output.telemetry??parseDecisionTelemetry(result.stderr,original);
       metrics=decisionMetrics(result.stderr,response,input,original);
+      insights=parseEngineInsights(result.stderr,response,original);
       const isCall=kind==='CHI'||kind==='PENG';
       const nonEmpty=arr=>Array.isArray(arr)&&arr.length>0;
       const rawReasons=isCall&&policy.isClosed!==false
@@ -288,7 +289,7 @@ export class TingfengSession {
     });
     const parts=output.response.split(/\s+/);
     if((parts[0]==='PLAY'||parts[0]==='LIZHI')&&!visibleHand.includes(parts[1]))throw Error('Bot discard absent from visible hand');
-    const pending={input,output,metrics,telemetry,searchSeconds,executable,visibleHand:[...visibleHand],ledger:nextLedger,elapsedMs:Date.now()-started,observedAt:new Date().toISOString(),verified:false,estimatedHistory:this.estimatedHistory??null};
+    const pending={input,output,metrics,telemetry,insights,searchSeconds,executable,visibleHand:[...visibleHand],ledger:nextLedger,elapsedMs:Date.now()-started,observedAt:new Date().toISOString(),verified:false,estimatedHistory:this.estimatedHistory??null};
     if(manualNorth&&output.response==='KITA Z4')pending.singleNorth=true;
     appendEvidence(`${this.directory}/decisions.jsonl`,JSON.stringify(pending)+'\n');
     if(callSearch)pending.callSearch=callSearch;

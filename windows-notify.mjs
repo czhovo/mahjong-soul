@@ -1,5 +1,7 @@
+import {existsSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {GAME} from './game-rules.mjs';
+import {resolveMacNotifyHelperPath} from './platform-paths.mjs';
 import {actionName} from './terminal-log.mjs';
 
 const POWERSHELL_EXE = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
@@ -171,18 +173,35 @@ class PersistentToastWorker {
   }
 
   ensureStarted() {
-    if (process.platform !== 'win32') return null;
+    if (process.platform !== 'win32' && process.platform !== 'darwin') return null;
     if (process.env.MAJSOUL_DISABLE_NOTIFICATIONS === '1' || process.env.NODE_TEST_CONTEXT) return null;
     if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null && this.proc.stdin?.writable) {
       return this.proc;
     }
     try {
-      const encoded = Buffer.from(buildToastWorkerScript(), 'utf16le').toString('base64');
-      const child = spawn(
-        POWERSHELL_EXE,
-        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-        {windowsHide: true, stdio: ['pipe', 'ignore', 'ignore']},
-      );
+      let child;
+      if (process.platform === 'darwin') {
+        const helperPath = resolveMacNotifyHelperPath();
+        if (!existsSync(helperPath)) return null;
+        child = spawn(helperPath, [], {stdio: ['pipe', 'ignore', 'pipe']});
+        child.stderr?.setEncoding?.('utf8');
+        let lastDiagAt = 0;
+        child.stderr?.on('data', chunk => {
+          const text = String(chunk ?? '').trim();
+          const now = Date.now();
+          if (text && now - lastDiagAt >= 30000) {
+            lastDiagAt = now;
+            try { process.stderr.write(`${text}\n`); } catch {}
+          }
+        });
+      } else {
+        const encoded = Buffer.from(buildToastWorkerScript(), 'utf16le').toString('base64');
+        child = spawn(
+          POWERSHELL_EXE,
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+          {windowsHide: true, stdio: ['pipe', 'ignore', 'ignore']},
+        );
+      }
       child.stdin?.setDefaultEncoding?.('utf8');
       child.stdin?.on('error', () => {
         if (this.proc === child) this.proc = null;
@@ -224,6 +243,15 @@ class PersistentToastWorker {
     try {
       if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end();
     } catch {}
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const killer = setTimeout(() => {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM');
+        } catch {}
+      }, 2500);
+      killer.unref?.();
+      proc.once?.('exit', () => clearTimeout(killer));
+    }
   }
 }
 
@@ -238,9 +266,28 @@ export function closeWindowsToast() {
 }
 
 export function sendWindowsToast({title, body = '', bodyLines = null, gameHwnd = 0}) {
-  if (process.platform !== 'win32') return false;
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return false;
   if (process.env.MAJSOUL_DISABLE_NOTIFICATIONS === '1' || process.env.NODE_TEST_CONTEXT) return false;
   if (sharedToastWorker.send({title, body, bodyLines, gameHwnd})) return true;
+  if (process.platform === 'darwin') {
+    try {
+      const safeTitle = String(title ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+      const lines = normalizeBodyLines(body, bodyLines);
+      const hwndNum = Number.isFinite(Number(gameHwnd)) ? Math.max(0, Math.trunc(Number(gameHwnd))) : 0;
+      const helperPath = resolveMacNotifyHelperPath();
+      if (!existsSync(helperPath)) return false;
+      const child = spawn(
+        helperPath,
+        ['--once', JSON.stringify({title: safeTitle, bodyLines: lines, gameHwnd: hwndNum})],
+        {stdio: 'ignore'},
+      );
+      child.on('error', () => {});
+      child.unref?.();
+      return true;
+    } catch {
+      return false;
+    }
+  }
   try {
     const script = buildToastPowerShellScript({title, body, bodyLines, gameHwnd});
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
@@ -272,30 +319,38 @@ export function formatRoundLabel(roundOrContext, fallbackWind = 0) {
   return `${wName}${handNum}局 ${honba}本场`;
 }
 
+export function extractAccountFromFilename(pathOrName) {
+  if (typeof pathOrName !== 'string' || !pathOrName) return null;
+  const name = pathOrName.split(/[\\/]/).at(-1) ?? '';
+  const m = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d{1,3})?_\[([^\]]+)\]_/.exec(name);
+  return m && m[1].trim() ? m[1].trim() : null;
+}
+
 export function parseWinScreenshotInfo(pathOrName) {
   if (typeof pathOrName !== 'string' || !pathOrName) return null;
   const name = pathOrName.split(/[\\/]/).at(-1);
   if (!name || /_终局_/.test(name)) return null;
-  // Pattern 1: <stamp>_<han>番<fu>符<points>点[_<yakuSuffix>].png
+  const account = extractAccountFromFilename(name);
+  // Pattern 1: <stamp>[_[<account>]]_<han>番<fu>符<points>点[_<yakuSuffix>].png
   const regular = /_(\d+|未识别)番(\d+|未识别)符(\d+|未识别)点(?:_([^_]+))?\.png$/.exec(name);
   if (regular) {
     const han = /^\d+$/.test(regular[1]) ? Number(regular[1]) : null;
     const fu = /^\d+$/.test(regular[2]) ? Number(regular[2]) : null;
     const points = /^\d+$/.test(regular[3]) ? Number(regular[3]) : null;
     const yakuSuffix = regular[4] ? regular[4].trim() : '';
-    return {han, fu, points, yakuman: null, yakumanLabel: null, yakuSuffix};
+    return {han, fu, points, yakuman: null, yakumanLabel: null, yakuSuffix, ...(account ? {account} : {})};
   }
-  // Pattern 2: <stamp>_<points>点_<label>_<yakuSuffix>.png
+  // Pattern 2: <stamp>[_[<account>]]_<points>点_<label>_<yakuSuffix>.png
   const yakumanWithYaku = /_(\d+|未识别)点_((?:(?:[两三四五六]|\d+)倍)?役满)_([^_]+)\.png$/.exec(name);
   if (yakumanWithYaku) {
     const points = /^\d+$/.test(yakumanWithYaku[1]) ? Number(yakumanWithYaku[1]) : null;
-    return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanWithYaku[2], yakuSuffix: yakumanWithYaku[3].trim()};
+    return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanWithYaku[2], yakuSuffix: yakumanWithYaku[3].trim(), ...(account ? {account} : {})};
   }
-  // Pattern 3: <stamp>_<label><points>点.png
+  // Pattern 3: <stamp>[_[<account>]]_<label><points>点.png
   const yakumanPlain = /_((?:(?:[两三四五六]|\d+)倍)?役满)(\d+|未识别)点\.png$/.exec(name);
   if (yakumanPlain) {
     const points = /^\d+$/.test(yakumanPlain[2]) ? Number(yakumanPlain[2]) : null;
-    return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanPlain[1], yakuSuffix: ''};
+    return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanPlain[1], yakuSuffix: '', ...(account ? {account} : {})};
   }
   return null;
 }
@@ -466,30 +521,78 @@ function frameForegroundFlag(frame) {
   return typeof flag === 'boolean' ? flag : null;
 }
 
+const TRANSIENT_BLOCKED_PATTERNS = [
+  /起手手牌尚未理牌完成/,
+  /等待理牌/,
+  /waiting_hand_sort/i,
+  /waiting_win_settlement/i,
+  /auto_win_waiting/i,
+  /等待和牌|等待自摸|等待荣和|等待结算|等待自动和牌/,
+  /等待自动拔北后的补摸|等待连续拔北后的补摸|waiting_auto_kita|waiting_dama_north/i,
+];
+
+export function isTransientBlockedReason(reason) {
+  if (typeof reason !== 'string' || !reason.trim()) return false;
+  return TRANSIENT_BLOCKED_PATTERNS.some(re => re.test(reason));
+}
+
 export class WindowsNotifier {
   constructor({
     enabled = true,
     cooldownMs = 30000,
+    blockedDelayMs = 0,
     now = () => Date.now(),
     sender = sendWindowsToast,
     warmer = warmupWindowsToast,
     closer = closeWindowsToast,
     isBackground = null,
+    onBlocked = null,
     appTitle = GAME.sanma ? '听风执牌（三麻）' : '听风执牌（四麻）',
   } = {}) {
     this.enabled = enabled && process.env.MAJSOUL_DISABLE_NOTIFICATIONS !== '1';
     this.cooldownMs = cooldownMs;
+    this.blockedDelayMs = Math.max(0, Number(blockedDelayMs) || 0);
     this.now = now;
     this.sender = sender;
     this.warmer = warmer;
     this.closer = closer;
     this.isBackground = isBackground;
+    this.onBlocked = onBlocked;
     this.appTitle = appTitle;
     this.sentHands = new Set();
     this.sentMatches = new Set();
     this.cooldowns = new Map();
+    this.blockedHookCooldowns = new Map();
+    this.pendingBlockedTimers = new Map();
     this.hwnd = 0;
+    this.account = null;
     this.matchSeq = 1;
+  }
+
+  cancelPendingBlockedNotifications() {
+    for (const timer of this.pendingBlockedTimers.values()) clearTimeout(timer);
+    this.pendingBlockedTimers.clear();
+  }
+
+  scheduleBlocked({reason, key, frame = null, hwnd = null}) {
+    if (isTransientBlockedReason(reason)) return false;
+    if (this.blockedDelayMs <= 0) {
+      return this.notifyBlocked({reason, key, frame, hwnd});
+    }
+    const timerKey = key ?? `blocked:${reason}`;
+    if (this.pendingBlockedTimers.has(timerKey)) return false;
+    const timer = setTimeout(() => {
+      this.pendingBlockedTimers.delete(timerKey);
+      this.notifyBlocked({reason, key, frame, hwnd});
+    }, this.blockedDelayMs);
+    timer.unref?.();
+    this.pendingBlockedTimers.set(timerKey, timer);
+    return true;
+  }
+
+  setAccount(name) {
+    const clean = typeof name === 'string' && name.trim() ? name.trim() : null;
+    this.account = clean;
   }
 
   warmup() {
@@ -502,6 +605,7 @@ export class WindowsNotifier {
   }
 
   close() {
+    this.cancelPendingBlockedNotifications();
     try {
       this.closer?.();
     } catch {}
@@ -536,7 +640,8 @@ export class WindowsNotifier {
       this.cooldowns.set(dedupeKey, ts);
     }
     const targetHwnd = Number.isFinite(Number(hwnd)) && Number(hwnd) > 0 ? Math.trunc(Number(hwnd)) : this.hwnd;
-    const resolvedTitle = title ?? (titleSuffix ? `${this.appTitle} · ${titleSuffix}` : this.appTitle);
+    const baseTitle = title ?? (titleSuffix ? `${this.appTitle} · ${titleSuffix}` : this.appTitle);
+    const resolvedTitle = this.account && !baseTitle.includes(`[${this.account}]`) ? `[${this.account}] ${baseTitle}` : baseTitle;
     const normalizedLines = normalizeBodyLines(body, bodyLines);
     const resolvedBody = normalizedLines.join('\n');
     return this.sender({title: resolvedTitle, body: resolvedBody, bodyLines: normalizedLines, gameHwnd: targetHwnd});
@@ -607,17 +712,46 @@ export class WindowsNotifier {
   }
 
   notifyBlocked({reason = '持续未推进', key = null, frame = null, hwnd = null}) {
-    return this.emit({
+    const dedupeKey = key ?? `blocked:${reason}`;
+    const sent = this.emit({
       titleSuffix: '运行阻塞',
       body: reason,
-      dedupeKey: key ?? `blocked:${reason}`,
+      dedupeKey,
       frame,
       hwnd,
     });
+    if (typeof this.onBlocked === 'function' && !isTransientBlockedReason(reason)) {
+      const ts = this.now();
+      const prev = this.blockedHookCooldowns.get(dedupeKey);
+      if (!Number.isFinite(prev) || ts - prev >= this.cooldownMs) {
+        this.blockedHookCooldowns.set(dedupeKey, ts);
+        try {
+          this.onBlocked({reason, key: dedupeKey, frame, hwnd, notified: Boolean(sent)});
+        } catch {}
+      }
+    }
+    return sent;
   }
 
   observeLiveEvent(event, {frame = null, hwnd = null} = {}) {
     if (!event?.kind) return false;
+    if ([
+      'evidence_recovered',
+      'input',
+      'staged_input',
+      'confirmation',
+      'discard_confirmed_by_next_hand',
+      'win_confirmation',
+      'manual_own_action',
+      'auto_win_waiting_settlement',
+      'dama_north_tsumo_click',
+      'dama_north_kita_click',
+      'kita_discard_observed',
+      'observed_own_kita_discard',
+    ].includes(event.kind)) {
+      this.cancelPendingBlockedNotifications();
+      return false;
+    }
     if (event.kind === 'verified_unchanged_discard_retry' && (event.retryCount ?? 0) >= 2) {
       return this.notifyRetryFailure({
         action: event.action,
@@ -658,7 +792,8 @@ export class WindowsNotifier {
       });
     }
     if (event.kind === 'unresolved') {
-      return this.notifyBlocked({
+      if (isTransientBlockedReason(event.reason) || isTransientBlockedReason(event.status)) return false;
+      return this.scheduleBlocked({
         reason: `动作尚未确认：${event.reason ?? event.status ?? '需要核对局面'}`,
         key: `blocked:unresolved:${event.reason ?? event.status ?? ''}`,
         frame,
@@ -666,7 +801,8 @@ export class WindowsNotifier {
       });
     }
     if (event.kind === 'evidence_blocked') {
-      return this.notifyBlocked({
+      if (isTransientBlockedReason(event.reason)) return false;
+      return this.scheduleBlocked({
         reason: `持续未推进：${event.reason ?? '局面识别阻塞'}`,
         key: `blocked:evidence:${event.reason ?? ''}`,
         frame,
@@ -674,12 +810,9 @@ export class WindowsNotifier {
       });
     }
     if (event.kind === 'auto_win_idle_until_next_round') {
-      return this.notifyBlocked({
-        reason: '疑似已和牌但未进入结算，本局已进入静默等待',
-        key: 'blocked:auto_win_idle',
-        frame,
-        hwnd,
-      });
+      // Always wait silently for settlement/next round without emitting a blocked notification.
+      this.cancelPendingBlockedNotifications();
+      return false;
     }
     if (event.kind === 'next_opening_blocked') {
       return this.notifyBlocked({
@@ -701,8 +834,10 @@ export class WindowsNotifier {
   }
 
   resetMatch() {
+    this.cancelPendingBlockedNotifications();
     this.matchSeq++;
     this.sentHands.clear();
     this.cooldowns.clear();
+    this.blockedHookCooldowns.clear();
   }
 }

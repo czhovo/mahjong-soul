@@ -1,4 +1,5 @@
 import {roundIdentity} from './round-boundary.mjs';
+import {frameScale} from './discard-target.mjs';
 const norm=t=>t?.replace(/0$/,'5');
 // Recovery evidence, not confirmation of an AHK input: combine the known
 // requested kong with newly exposed matching faces and concealed-hand removal.
@@ -8,8 +9,9 @@ export function recoverOwnKong(pending,frame){
  if(!roundIdentity(frame)||JSON.stringify(roundIdentity(before))!==JSON.stringify(roundIdentity(frame)))return frame;
  const previous=before.hand.tiles.map(t=>t.tile),four=previous.filter(t=>norm(t)===norm(tile));
  if(four.length!==4||!(frame.hand?.complete||frame.hand?.outline_verified&&!frame.hand?.rejected?.length))return frame;
+ const scale=frameScale(frame);
  const oldFaces=before.meld_faces??[],faces=[...(frame.meld_faces??[])];
- for(const old of oldFaces){const i=faces.findIndex(t=>t.tile===old.tile&&Math.hypot(t.center[0]-old.center[0],t.center[1]-old.center[1])<8);if(i<0)return frame;faces.splice(i,1);}
+ for(const old of oldFaces){const i=faces.findIndex(t=>t.tile===old.tile&&Math.hypot(t.center[0]-old.center[0],t.center[1]-old.center[1])<8*scale);if(i<0)return frame;faces.splice(i,1);}
  if(faces.length!==2||faces.some(t=>norm(t.tile)!==norm(tile)||!t.color?.verified))return frame;
  const count=before.own_melds.groups.length+1,hand=frame.hand.tiles.map(t=>t.tile);
  if(![13-3*count,14-3*count].includes(hand.length)||hand.some(t=>norm(t)===norm(tile)))return frame;

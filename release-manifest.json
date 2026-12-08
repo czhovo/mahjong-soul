@@ -1,82 +1,82 @@
 {
   "repository": "czhovo/mahjong-soul",
-  "releaseTag": "v15",
-  "controller": "v15",
-  "recognize": "v7",
+  "releaseTag": "v16",
+  "controller": "v16",
+  "recognize": "v9",
   "execute": "v4",
   "engineBundle": {
     "architecture": "x64",
-    "name": "mahjong-soul-engines-v111-v21-windows-x64.zip",
-    "url": "https://github.com/czhovo/mahjong-soul/releases/download/v15/mahjong-soul-engines-v111-v21-windows-x64.zip",
-    "sha256": "a48b5d5bd40e2ec6e34fdf66f55105e40bca839ebe2dc496715397083cf28daa",
-    "size": 7369107
+    "name": "mahjong-soul-engines-v119-v25-windows-x64.zip",
+    "url": "https://github.com/czhovo/mahjong-soul/releases/download/v16/mahjong-soul-engines-v119-v25-windows-x64.zip",
+    "sha256": "bdbde1c6e7d1a7ba9642f79de3284290614d066b9b6f5c29026105f0d2ad361b",
+    "size": 7485570
   },
   "engines": [
     {
       "players": 4,
       "architecture": "x64",
       "profile": "5p5",
-      "version": "v111-5p5",
+      "version": "v119-5p5",
       "searchSeconds": 5.5,
-      "archiveEntry": "windows-x64/tingfeng-v111-5p5.exe",
-      "path": "engines/v111-5p5/bot.exe",
-      "sha256": "2666478384e986e195e5825f6f7113b5007d2d11edea2301ff18d195eb0a13ae",
-      "size": 2985472
+      "archiveEntry": "windows-x64/tingfeng-v119-5p5.exe",
+      "path": "engines/v119-5p5/bot.exe",
+      "sha256": "71683958fe3a4a2df2e90ee7da0104a3e4cde2fccf4bcb5179bc0d8194b55ddc",
+      "size": 3043840
     },
     {
       "players": 4,
       "architecture": "x64",
       "profile": "3p5",
-      "version": "v111-3p5",
+      "version": "v119-3p5",
       "searchSeconds": 3.5,
-      "archiveEntry": "windows-x64/tingfeng-v111-3p5.exe",
-      "path": "engines/v111-3p5/bot.exe",
-      "sha256": "a58106dbdec77db5d6a533b06eaeb11387a615d97167d3f4f54c837e4cc46ddc",
-      "size": 2985472
+      "archiveEntry": "windows-x64/tingfeng-v119-3p5.exe",
+      "path": "engines/v119-3p5/bot.exe",
+      "sha256": "ff1a2fb42e199fc57c064ad9a79d85563724dddbdff271cf7d90d0be05b6a667",
+      "size": 3043840
     },
     {
       "players": 4,
       "architecture": "x64",
       "profile": "2p2",
-      "version": "v111-2p2",
+      "version": "v119-2p2",
       "searchSeconds": 2.2,
-      "archiveEntry": "windows-x64/tingfeng-v111-2p2.exe",
-      "path": "engines/v111-2p2/bot.exe",
-      "sha256": "27f9ffd977d90f299c9fb5cae649d31cb19b50b0042dc7e4df7bbe0b003d5cda",
-      "size": 2985472
+      "archiveEntry": "windows-x64/tingfeng-v119-2p2.exe",
+      "path": "engines/v119-2p2/bot.exe",
+      "sha256": "8030cd19c30f09a6920a27a1dee4c20be84d24ea212995a7c7d7b193466b42a5",
+      "size": 3043840
     },
     {
       "players": 3,
       "architecture": "x64",
       "profile": "5p5",
-      "version": "v21-5p5",
+      "version": "v25-5p5",
       "searchSeconds": 5.5,
-      "archiveEntry": "windows-x64/tingyuan-v21-5p5.exe",
-      "path": "sanma/engines/tingyuan-v21-5p5.exe",
-      "sha256": "9074b347296f8875c5ec46da084fdc2e57beb58143ccdb2562016dccf4cc72d8",
-      "size": 3080704
+      "archiveEntry": "windows-x64/tingyuan-v25-5p5.exe",
+      "path": "sanma/engines/tingyuan-v25-5p5.exe",
+      "sha256": "821a115171b75ef020379ce208d0514dc87d6ddd3dffb2432b23542906719801",
+      "size": 3077120
     },
     {
       "players": 3,
       "architecture": "x64",
       "profile": "3p5",
-      "version": "v21-3p5",
+      "version": "v25-3p5",
       "searchSeconds": 3.5,
-      "archiveEntry": "windows-x64/tingyuan-v21-3p5.exe",
-      "path": "sanma/engines/tingyuan-v21-3p5.exe",
-      "sha256": "ab704def6e597130eb86076359636d09ca606690a88ef51bc59c3062b3339f7e",
-      "size": 3080704
+      "archiveEntry": "windows-x64/tingyuan-v25-3p5.exe",
+      "path": "sanma/engines/tingyuan-v25-3p5.exe",
+      "sha256": "165ca6b9ba86506fd4536fa60bbf5dced916ff432014a77d8c326e1c7cbeba68",
+      "size": 3077120
     },
     {
       "players": 3,
       "architecture": "x64",
       "profile": "2p2",
-      "version": "v21-2p2",
+      "version": "v25-2p2",
       "searchSeconds": 2.2,
-      "archiveEntry": "windows-x64/tingyuan-v21-2p2.exe",
-      "path": "sanma/engines/tingyuan-v21-2p2.exe",
-      "sha256": "e0ad76b2a6ee6ccfac12ea97bb15d8c36716f0490037d265258f2e6f95d167ae",
-      "size": 3080704
+      "archiveEntry": "windows-x64/tingyuan-v25-2p2.exe",
+      "path": "sanma/engines/tingyuan-v25-2p2.exe",
+      "sha256": "7fd896d626ee0a00b4c140e87dc014fae2f320494975464f45237fdffe665738",
+      "size": 3077120
     }
   ],
   "autohotkey": {

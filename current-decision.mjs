@@ -2,6 +2,7 @@ import {riichiEvents} from './confirmed-riichi.mjs';
 import {GAME,remainingHands} from './game-rules.mjs';
 import {assertVisibleHand} from './hand-ledger.mjs';
 import {roundIdentity} from './round-boundary.mjs';
+import {frameScale} from './discard-target.mjs';
 import {callCombinations} from './planned-call-choice.mjs';
 
 const meldEvidence=frame=>Object.fromEntries(GAME.positions.map(p=>{
@@ -10,17 +11,78 @@ const meldEvidence=frame=>Object.fromEntries(GAME.positions.map(p=>{
 }));
 const changedMeldEvidence=(a,b)=>Object.keys(a).some(p=>a[p]!==null&&b[p]!==null&&a[p]!==b[p]);
 
-// CHI fixes the source even during the dark part of the turn lamp. For PENG
-// use the lit opponent; never select a player just because their tail matches.
+export function hasReactionActionButton(controls){
+ const c=controls??{};
+ return !!(c.CHI||c.PENG||c.GANG||c.RONG||c.HU);
+}
+
+// Returns true if `evidence` corresponds to a discard already committed in `session.requests`
+// that has since been superseded by later turns (another DRAW / PLAY / LIZHI / call).
+export function isStaleCommittedDiscard(session,evidence){
+ if(!evidence?.round?.seats||!evidence.position||!Number.isInteger(evidence.slot)||!evidence.tile)return false;
+ const targetSeat=evidence.round.seats[evidence.position];
+ if(!Number.isInteger(targetSeat))return false;
+ const reqs=session?.requests??[];
+ if(!reqs.length)return false;
+ const rows=Array.from({length:4},()=>[]);
+ let last=null;
+ for(let i=0;i<reqs.length;i++){
+  const w=(reqs[i]?.state??'').trim().split(/\s+/);
+  if(w[0]!=='3')continue;
+  const seat=Number(w[1]),kind=w[2];
+  if(['CHI','PENG','GANG'].includes(kind)&&last&&seat!==last.seat&&rows[last.seat].at(-1)===last){
+   rows[last.seat].pop();last=null;
+  }
+  if(['PLAY','LIZHI'].includes(kind)||(['CHI','PENG'].includes(kind)&&w.length===7)){
+   last={index:i,seat,tile:w.at(-1)};
+   rows[seat].push(last);
+  }
+ }
+ const committed=rows[targetSeat]?.[evidence.slot];
+ if(!committed||committed.tile!==evidence.tile)return false;
+ // If any later request exists after this committed discard (e.g. another player's DRAW/PLAY/call),
+ // it is strictly stale and must never be replayed as a fresh trigger discard.
+ return committed.index<reqs.length-1;
+}
+
+// CHI fixes the source even during the dark part of the turn lamp. For PENG/GANG/RONG/HU
+// require at least one actionable button alongside PASS and match the lit opponent turn.
 export function matchesCallButtons(frame,event){
  const c=frame.controls??{};
- if(!c.PASS||(!c.PENG&&!c.CHI))return true;
+ if(!c.PASS)return true;
+ if(!hasReactionActionButton(c))return false;
  const w=(event?.state??'').split(' '),tile=w.at(-1);
- if(w[0]!=='3'||!['PLAY','LIZHI','CHI','PENG'].includes(w[2])||!frame.hand?.complete)return false;
+ if(w[0]!=='3'||!['PLAY','LIZHI','CHI','PENG','BUGANG','KITA'].includes(w[2])||!frame.hand?.complete)return false;
  const pos=Object.keys(frame.round?.seat_identity?.seats??{}).find(p=>frame.round.seat_identity.seats[p]===Number(w[1]));
  const turn=frame.round.turn?.position;
  return !!pos&&pos!=='self'&&(!turn||turn===pos)&&(!c.CHI||pos==='left')&&
   ['CHI','PENG'].every(k=>!c[k]||callCombinations(frame.hand.tiles.map(t=>t.tile),k,tile).length>0);
+}
+// Detect single-frame recognition lag where PASS is visible on an opponent discard,
+// but an expected legal PENG (or Yonma upstream CHI when only PASS appeared) has not yet been detected.
+export function missingExpectedCallButtons(frame,event,{riichi=false}={}){
+ const c=frame?.controls??{};
+ if(!c.PASS||riichi||!frame?.hand?.complete||frame.hand.rejected?.length)return [];
+ const rest=frame.round?.remaining?.value;
+ if(Number.isInteger(rest)&&rest<=0)return [];
+ const w=(event?.state??'').trim().split(/\s+/);
+ if(w[0]!=='3')return [];
+ const kind=w[2];
+ const tile=['PLAY','LIZHI'].includes(kind)?w[3]:(['CHI','PENG'].includes(kind)&&w.length===7?w[6]:null);
+ if(!tile)return [];
+ const seats=frame.round?.seat_identity?.seats??{};
+ const actor=Number(w[1]);
+ if(!Number.isInteger(actor)||actor===seats.self)return [];
+ const pos=Object.keys(seats).find(p=>seats[p]===actor);
+ if(!pos||pos==='self')return [];
+ const hand=frame.hand.tiles.map(t=>t.tile);
+ const missing=[];
+ if(!c.PENG&&callCombinations(hand,'PENG',tile).length>0)missing.push('PENG');
+ const noCallButton=!c.CHI&&!c.PENG&&!c.GANG&&!c.RONG&&!c.HU;
+ if(!GAME.sanma&&pos==='left'&&!tile.startsWith('Z')&&noCallButton&&callCombinations(hand,'CHI',tile).length>0){
+  missing.push('CHI');
+ }
+ return missing;
 }
 export function promptDiscard(frame){
  const c=frame.controls,round=roundIdentity(frame);
@@ -31,8 +93,9 @@ export function promptDiscard(frame){
  if(!t?.color?.verified||t.tracking||typeof t.sideways!=='boolean')return null;
  // A rejected old identity does not obscure the last discard if every
  // occupied outline is accounted for by a decoded tile.
+ const pad=2*frameScale(frame);
  if(!r.complete&&(!r.face_boxes?.length||r.face_count!==r.tiles.length||
-    !r.face_boxes.every(([x,y,w,h])=>r.tiles.some(v=>v.center&&v.center[0]>=x-2&&v.center[0]<=x+w+2&&v.center[1]>=y-2&&v.center[1]<=y+h+2))))return null;
+    !r.face_boxes.every(([x,y,w,h])=>r.tiles.some(v=>v.center&&v.center[0]>=x-pad&&v.center[0]<=x+w+pad&&v.center[1]>=y-pad&&v.center[1]<=y+h+pad))))return null;
  const hand=frame.hand.tiles.map(v=>v.tile);
  if(['CHI','PENG'].some(k=>c[k]&&!callCombinations(hand,k,t.tile).length))return null;
  return {round,position,slot:r.tiles.length-1,tile:t.tile,sideways:t.sideways,melds:meldEvidence(frame),
@@ -120,9 +183,11 @@ export function currentDecision(session,before,frame,recent,{consumed=[],publicM
    assumptions:['历史观察未能完整衔接；保留已提交历史，以与账本完全一致的当前手牌和新摸牌立即决策，不重建']};
  }
  if(frame.controls?.PASS){
+  if(!hasReactionActionButton(frame.controls))return null;
   try{assertVisibleHand(session.ledger,visible);}catch{return null;}
   const fresh=newDiscardEvidence(recent,frame);
-  const evidence=promptDiscard(frame)??[fresh,reactionEvidence].find(e=>e&&matchesCallButtons(frame,e.event));
+  const candidates=[promptDiscard(frame),fresh,reactionEvidence].filter(e=>e&&!isStaleCommittedDiscard(session,e));
+  const evidence=candidates.find(e=>matchesCallButtons(frame,e.event));
   if(evidence&&(!frame.controls.CHI||evidence.position==='left')&&JSON.stringify(evidence.round)===JSON.stringify(round)&&
      !changedMeldEvidence(evidence.melds??{},meldEvidence(frame))){
    const river=frame.rivers?.[evidence.position],t=river?.tiles?.[evidence.slot];

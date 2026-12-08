@@ -5,6 +5,7 @@ import {resolve} from 'node:path';
 import {GAME} from './game-rules.mjs';
 import {VERSIONS} from './version-info.mjs';
 
+const engineKey=GAME.sanma?'tingyuan':'tingfeng';
 const release=GAME.sanma?VERSIONS.tingyuan:VERSIONS.tingfeng;
 const profiles=['5p5','3p5','2p2'];
 function executableFor(profile){
@@ -18,8 +19,9 @@ export const SHORT_EXECUTABLE=executableFor('3p5');
 export async function verifyEngineBuild(executable,withPair=true){
  const path=resolve(executable);
  const pins=JSON.parse(await readFile(new URL('./engine-pins.json',import.meta.url),'utf8'));
+ const releasePins=pins?.[engineKey]?.[release]??pins?.[release];
  const sha256=createHash('sha256').update(await readFile(path)).digest('hex');
- const profile=profiles.find(p=>pins[release]?.[p]===sha256);
+ const profile=profiles.find(p=>releasePins?.[p]===sha256);
  if(!profile)throw Error(`引擎与听风执牌 ${VERSIONS.interface} 的构建记录不匹配：${path}`);
  const build={version:`${release}-${profile}`,executable:path,sha256,searchSeconds:Number(profile.replace('p','.'))};
  const next=profiles[profiles.indexOf(profile)+1];

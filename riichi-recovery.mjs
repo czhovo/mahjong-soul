@@ -1,5 +1,6 @@
 import {sameReactionWindow} from './reaction-window.mjs';
 import {unchangedDiscard} from './unchanged-discard.mjs';
+import {offsetButtonCenter} from './discard-target.mjs';
 export async function retryUnchangedRiichi(adapter,pending){
  if(!pending.decision.output.response.startsWith('LIZHI ')||pending.riichiAccepted||
     performance.now()-(pending.lastRiichiButtonRetryAt??pending.sentAt??pending.started)<800)return null;
@@ -13,6 +14,6 @@ export async function retryUnchangedRiichi(adapter,pending){
  pending.buttonRetried=true;
  pending.lastRiichiButtonRetryAt=performance.now();pending.lastRiichiButtonRetryFrame=current.id;
  const center=current.controls.LIZHI.center;
- const receipt=await adapter.sendClick(current,[center[0],center[1]+18]);
+ const receipt=await adapter.sendClick(current,offsetButtonCenter(center,current));
  return {status:'special_button_retried',action:pending.decision.output.response,before:pending.before.id,frame:current.id,receipt,totalMs:performance.now()-pending.started,recovery:true};
 }

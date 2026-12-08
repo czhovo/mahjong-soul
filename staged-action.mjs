@@ -17,12 +17,13 @@ import {retryUnchangedRiichi} from './riichi-recovery.mjs';
 import {changedRound,conflictingRound,roundIdentity,AbnormalBoundaryTracker} from './round-boundary.mjs';
 import {sameReactionWindow,samePassPrompt} from './reaction-window.mjs';
 import {unchangedDiscard} from './unchanged-discard.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
 
 // Continues one bot decision through the client's staged UI. Does not decide
 // again, repeat a sent input, or treat an input receipt as completion.
-export async function advanceStaged(adapter,session,pending){
+export async function advanceStaged(adapter,session,pending,options={}){
  let result;
- try{result=await advanceStage(adapter,session,pending);}catch(error){
+ try{result=await advanceStage(adapter,session,pending,options);}catch(error){
   if(error.outputOutcomeUnknown)result={status:'waiting_special_frame',reason:'点击回执未知，保留阶段并识别实际效果：'+error.message};
   else if(error.inputNotSent)result={status:'waiting_special_frame',reason:'点击前被拒绝，保留阶段并用新画面重试：'+error.message};
   else if(error.message==='Recognition timeout')result={status:'waiting_special_frame',reason:'动画期间识别超时，保留操作阶段继续识别'};
@@ -34,7 +35,7 @@ export async function advanceStaged(adapter,session,pending){
  return result;
 }
 
-async function advanceStage(adapter,session,pending){
+async function advanceStage(adapter,session,pending,options={}){
  const kind=pending.decision.output.response.split(' ')[0];
  const phaseTwo=['CHI','PENG'].includes(kind);
  if(phaseTwo)pending.discardStageStarted??=pending.sentAt??performance.now();
@@ -368,10 +369,22 @@ async function advanceStage(adapter,session,pending){
     catch(error){return {status:'waiting_special_public_proof',reason:error.message};}
     const result=verifiedDiscardResult;
     if(result&&sequence.discard===result.response.split(' ')[1]&&(!Object.hasOwn(pending,'announcedDiscardRevision')||pending.announcedDiscardRevision!==result.revision)){
-      await pending.reportDiscardDecision?.(result.response,pending.decision.metrics,discardBefore,result.telemetry);
+      await pending.reportDiscardDecision?.(result.response,pending.decision.metrics,discardBefore,result.telemetry,result.decision_options??null);
       pending.announcedDiscardRevision=result.revision;
     }
     if(discardBefore.acceptedRiichi)adapter.acceptRiichi(discardBefore.acceptedRiichi);
+  if(verifiedDiscardResult&&Number.isFinite(options.minDecisionMs)&&options.minDecisionMs>0){
+    const searchMs=Number.isFinite(pending.discardSearchMs)?pending.discardSearchMs:0;
+    const waitMs=options.minDecisionMs-searchMs;
+    if(waitMs>0){
+      const waitStarted=performance.now();
+      try{await delay(waitMs,undefined,options.signal?{signal:options.signal}:undefined);}catch(error){
+        if(error?.name==='AbortError'||options.signal?.aborted)return {status:'stopped',pending:true};
+        throw error;
+      }
+      pending.discardSearchMs=searchMs+(performance.now()-waitStarted);
+    }
+  }
   const operationStarted=performance.now();
   // Keep the original observation for the adapter's latest-frame identity
   // check; retain sourced temporal tracking only in the subsequent anchor.

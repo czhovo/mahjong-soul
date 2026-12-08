@@ -45,7 +45,11 @@ class TolerantScene:
         if not changed:
             difference=cv2.absdiff(pixels,self.reference)
             mask=cv2.bitwise_not(cv2.inRange(difference,(0,0,0),(24,24,24)))
-            mask[122:222,292:392]=0
+            sx=(image.width-2)/1366;sy=(image.height-32)/768
+            cx0,cy0,cx1,cy1=(1+583*sx,31+213*sy,1+783*sx,31+413*sy)
+            rx0,rx1=max(0,round(cx0*684/image.width)),min(684,round(cx1*684/image.width))
+            ry0,ry1=max(0,round(cy0*400/image.height)),min(400,round(cy1*400/image.height))
+            mask[ry0:ry1,rx0:rx1]=0
             count,labels,stats,centers=cv2.connectedComponentsWithStats(mask,8)
             changed=bool(np.any(stats[1:,cv2.CC_STAT_AREA]>=40))
         if changed:

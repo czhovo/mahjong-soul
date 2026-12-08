@@ -33,18 +33,19 @@ def number_value(digits,negative=False,colored=False):
  return int(''.join(d['digit'] for d in digits))*(-1 if negative else 1)
 
 def number(image,box,colored=False):
+ sx,sy=scale_of(image);area_scale=sx*sy
  x0,y0,x1,y1=box;im=crop_native(image,(x0,y0,x1,y1))
  if colored:
   b,g,r=[im[:,:,i].astype(float) for i in range(3)]
   binary=(((g>100)&(g>r*1.18)&(g>b*1.02))|((r>140)&(r>g*1.4)&(r>b*1.3))).astype(np.uint8)*255
  else:binary=white(im)
  _,_,stats,_=cv2.connectedComponentsWithStats(binary)
- boxes=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>=8 and s[3]>=9)
- neg=bool(boxes and any(s[4]>=5 and s[3]<=6 and s[2]>=5 and s[0]+s[2]<=boxes[0][0] for s in stats[1:]))
+ boxes=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>=8*area_scale and s[3]>=9*sy)
+ neg=bool(boxes and any(s[4]>=5*area_scale and s[3]<=6*sy and s[2]>=5*sx and s[0]+s[2]<=boxes[0][0] for s in stats[1:]))
  if not colored:
   # A leading minus scales with the score digits; at 1080p it can
   # exceed the old six-pixel limit and enter the digit candidates.
-  components=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>=5)
+  components=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>=5*area_scale)
   neg=False
   if len(components)>=2:
    x,y,w,h=components[0]

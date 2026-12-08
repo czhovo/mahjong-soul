@@ -139,21 +139,19 @@ export function manualActionBaseFrame(anchor,afterFrame,seat){
   }
 
   const selfRiver=base.rivers?.self;
-  if(selfRiver?.complete&&Array.isArray(selfRiver.tiles)){
-    const afterSelf=afterFrame?.rivers?.self;
-    const riverUnchanged=afterSelf?.complete&&Array.isArray(afterSelf.tiles)&&afterSelf.tiles.length===selfRiver.tiles.length;
-    const calledAway=riverUnchanged&&Number.isInteger(seat)?opponentCalledOurDiscard(base,afterFrame,seat):null;
-    if(calledAway&&calledAway.calledTile===tile&&afterFrame?.opponent_melds?.[calledAway.position]){
-      next.opponent_melds[calledAway.position]=structuredClone(afterFrame.opponent_melds[calledAway.position]);
-    }else{
-      next.rivers.self={
-        ...selfRiver,
-        tiles:[
-          ...selfRiver.tiles,
-          {tile,sideways:kind==='LIZHI',color:{verified:true},tracking:false},
-        ],
-      };
-    }
+  const afterSelf=afterFrame?.rivers?.self;
+  const sameRiverLen=Array.isArray(selfRiver?.tiles)&&Array.isArray(afterSelf?.tiles)&&afterSelf.tiles.length===selfRiver.tiles.length;
+  const calledAway=(sameRiverLen||!selfRiver?.complete)&&Number.isInteger(seat)?opponentCalledOurDiscard(base,afterFrame,seat):null;
+  if(calledAway&&calledAway.calledTile===tile&&afterFrame?.opponent_melds?.[calledAway.position]){
+    next.opponent_melds[calledAway.position]=structuredClone(afterFrame.opponent_melds[calledAway.position]);
+  }else if(selfRiver?.complete&&Array.isArray(selfRiver.tiles)){
+    next.rivers.self={
+      ...selfRiver,
+      tiles:[
+        ...selfRiver.tiles,
+        {tile,sideways:kind==='LIZHI',color:{verified:true},tracking:false},
+      ],
+    };
   }
 
   if(kind==='LIZHI'&&Number.isInteger(next.round?.counters?.riichi_sticks)&&

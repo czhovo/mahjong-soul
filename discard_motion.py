@@ -1,196 +1,414 @@
-"""Visible opponent discard origin from tile positions and hand consolidation.
-Never decodes concealed faces. Only tile backs are tracked; no hand/body recognition.
-An observed old-hand vacancy means tedashi; otherwise use tsumogiri.
+"""Visible opponent discard origin via fixed perspective hand-slot occupancy.
+
+Physical principle:
+- In the calibrated 1368x800 Majsoul layout, every opponent's concealed hand slots
+  (slot 0..N-1, where N in {13, 10, 7, 4, 1}) and drawn-tile slot (slot N) sit at
+  100% fixed coordinates determined purely by 3D perspective.
+- Never dynamically search for hand edges or track drifting row lengths.
+- Tsumogiri (摸切): the drawn slot N goes occupied -> empty while all N original
+  fixed slots (0..N-1) remain intact.
+- Tedashi (手切): exactly ONE fixed original slot k in 0..N-1 drops/vacates while
+  the other N-1 original slots remain intact, held stationary for >=2 frames.
+- Arm/hand occlusion: >=2 original slots drop simultaneously -> discard the entire
+  frame and never use occluded frames as evidence.
 """
-import cv2
 import numpy as np
 from frame_layout import calibrate
-from native_layout import scale_of,pixel_box,pixel_points,layout_points
-from hand_positions import remember_tiles as remember_native_tiles,locate_tiles
+from native_layout import pixel_points
+from tile_back_model import sample_tile_back, tile_back_mask
+from empty_table_ref import sample_table_palette_lab, table_pixel_mask
 
-def remember_tiles(image,points,position):
-    return remember_native_tiles(image,pixel_points(points,image).tolist(),position,scale_of(image))
+REGIONS = {
+    'opposite': (430, 31, 965, 105),
+    'left': (90, 85, 275, 550),
+    'right': (1070, 95, 1310, 630),
+}
 
-REGIONS={'opposite':(430,31,965,105),'left':(90,85,275,550),'right':(1070,95,1310,630)}
+# Fixed 1D scanlines in calibrated 1368x800 layout coords, ordered ANCHOR END (slot 0) -> DRAW END.
+SCAN_LINES = {
+    'opposite': ((955.0, 62.0), (445.0, 62.0), (0.0, 1.0), 6),
+    'left': ((276.4, 96.0), (145.8, 520.0), (1.0, 0.0), 4),
+    'right': ((1252.0, 610.0), (1131.4, 130.0), (1.0, 0.0), 4),
+}
 
-def tile_backs(image,position,base_count=None):
-    sx,sy=scale_of(image);x0,y0,x1,y1=pixel_box(image,REGIONS[position]);roi=image[y0:y1,x0:x1]
-    b,g,r=[roi[:,:,i].astype(np.int16) for i in range(3)]
-    mask=((r>140)&(g>75)&(g<210)&(b<100)&(r>g*1.12)).astype(np.uint8)
-    mask=cv2.erode(mask,np.ones((max(1,round(7*sy)),max(1,round(7*sx))),np.uint8))
-    n,labels,stats,centers=cv2.connectedComponentsWithStats(mask,8)
-    out=[]
-    for i in range(1,n):
-        x,y,w,h,area=stats[i]
-        if not (40<=area/(sx*sy)<=3000 and 8<=w/sx<=55 and 12<=h/sy<=85):continue
-        cx,cy=layout_points(centers[i]+[x0,y0],image)
-        # Exclude dora, melds and avatars outside the slanted concealed rows.
-        if position=='left' and abs(cx-(272-.265*cy))>22:continue
-        if position=='right' and abs(cx-(1065+.335*cy))>25:continue
-        if position=='opposite' and not 40<cy<84:continue
-        out.append([float(cx),float(cy)])
-    if position in ('left','right'):
-        # Side backs touch along their perspective edges: connected components
-        # alone merge adjacent tiles. Sample their fixed rendered face centers.
-        ys=[113,135,156,179,202,227,252,278,305,333,362,392,430] if position=='left' else [211,235,260,286,313,341,370,400,432,464,498,534,576]
-        points=[]
-        for y in ys:
-            x=round(292-.318*y if position=='left' else 1075+.317*y)
-            a,b0,a1,b1=pixel_box(image,(x-3,y-3,x+4,y+4));c=image[b0:b1,a:a1].astype(float);b,g,r=[c[:,:,i] for i in range(3)]
-            if (((r>140)&(g>75)&(g<210)&(b<100)&(r>g*1.12)).mean()>.8):points.append([float(x),float(y)])
-        # The two side rows have opposite anchors. Calls shorten the left
-        # row at its lower end, and the right row at its upper end. Requiring
-        # the left row to reach the original 13th slot loses every later draw.
-        suffix=[]
-        for y in (ys if position=='left' else reversed(ys)):
-            hit=next((c for c in points if c[1]==y),None)
-            if hit is None:break
-            suffix.append(hit)
-        suffix.sort(key=lambda p:p[1])
-        # A separated draw can cover multiple nominal sample slots once calls
-        # shorten the row. Keep the established concealed row cardinality;
-        # find the one new tile by its component, not by counting those slots.
-        if base_count in (1,4,7,10,13) and len(suffix)>base_count and len(suffix) not in (1,4,7,10,13):
-            suffix=suffix[:base_count] if position=='left' else suffix[-base_count:]
-        if suffix:
-            extra=[c for c in out if not near(c,suffix) and
-                   (suffix[-1][1]+30<c[1]<suffix[-1][1]+75 if position=='left' else suffix[0][1]-65<c[1]<suffix[0][1]-30)]
-            out=suffix+extra
-        else:out=[]
-    return sorted(out,key=lambda c:c[0] if position=='opposite' else c[1])
+VALID_HAND_COUNTS = (13, 10, 7, 4, 1)
 
-def near(point,points):return any((point[0]-p[0])**2+(point[1]-p[1])**2<100 for p in points)
 
-def hand_strip(image,points,position):
-    """Freeze the original row footprint, including both edge tiles."""
-    if not points:return None
-    axis=0 if position=='opposite' else 1
-    ps=np.asarray(sorted(points,key=lambda p:p[axis]),dtype=float)
-    pitch=float(np.median(np.diff(ps[:,axis]))) if len(ps)>1 else (33 if axis==0 else 30)
-    start,end=ps[0].copy(),ps[-1].copy()
-    direction=(end-start)/(end[axis]-start[axis]) if len(ps)>1 else np.array([1.,0.] if axis==0 else [-.318 if position=='left' else .317,1.])
-    start-=direction*pitch*.50;end+=direction*pitch*.50
-    centers=start+np.arange(int(end[axis]-start[axis])+1)[:,None]*direction
-    perpendicular=np.array([0.,1.] if axis==0 else [1.,0.])
-    coords=np.rint(pixel_points(centers[:,None,:]+np.arange(-16,17)[None,:,None]*perpendicular,image)).astype(int)
-    coords[:,:,0]=np.clip(coords[:,:,0],0,image.shape[1]-1)
-    coords[:,:,1]=np.clip(coords[:,:,1],0,image.shape[0]-1)
-    pixels=image[coords[:,:,1],coords[:,:,0]].astype(float)
-    b,g,r=[pixels[:,:,i] for i in range(3)]
-    occupied=(r>140)&(g>75)&(g<210)&(b<100)&(r>g*1.12)
-    return {'coords':coords,'occupied':occupied}
+def _slot_boundary(position, k):
+    """Fixed 3D-perspective boundary s(k) along SCAN_LINES[position] for tile index k."""
+    if position == 'right':
+        return 44.32 * k / (1.0 + 0.0231 * k)
+    if position == 'left':
+        return 33.0 + 23.0 * k / (1.0 - 0.0115 * k)
+    return 2.0 + 33.3 * k
 
-def row_gap(image,strip):
-    """A gap is exposed blue table in a previously occupied part of the row.
-    Missing orange alone (hand animation, shadow, outline or merged components)
-    is not a gap. The external drawn-tile separation is outside this strip.
+
+_DRAW_GAP = {'right': 5.0, 'left': 12.0, 'opposite': 14.0}
+
+
+def _build_fixed_slots(position, line_len):
+    """Precompute fixed (c0, c1) index ranges for the 13 hand slots and 5 draw slots."""
+    hand_slots = []
+    for k in range(13):
+        a = _slot_boundary(position, k)
+        b = _slot_boundary(position, k + 1)
+        w = b - a
+        c0 = max(0, min(line_len - 1, int(round(a + 0.22 * w))))
+        c1 = max(c0 + 1, min(line_len, int(round(b - 0.22 * w))))
+        hand_slots.append((c0, c1))
+
+    draw_slots = {}
+    gap = _DRAW_GAP[position]
+    for n in VALID_HAND_COUNTS:
+        a = _slot_boundary(position, n)
+        b = _slot_boundary(position, n + 1) if n < 13 else a + (a - _slot_boundary(position, 12))
+        w = b - a
+        da = a + gap
+        db = da + w
+        c0 = max(0, min(line_len - 1, int(round(da + 0.20 * w))))
+        c1 = max(c0 + 1, min(line_len, int(round(db - 0.20 * w))))
+        draw_slots[n] = (c0, c1)
+    return hand_slots, draw_slots
+
+
+def _build_scan_coords(image_shape, position):
+    (x0, y0), (x1, y1), (nx, ny), half_w = SCAN_LINES[position]
+    length = int(round(np.hypot(x1 - x0, y1 - y0)))
+    ts = np.linspace(0.0, 1.0, length, dtype=np.float32)
+    xs = x0 + (x1 - x0) * ts
+    ys = y0 + (y1 - y0) * ts
+    offs = np.arange(-half_w, half_w + 1, 2, dtype=np.float32)
+    pts = np.stack([xs[:, None] + nx * offs[None, :], ys[:, None] + ny * offs[None, :]], axis=-1)
+    dummy = np.empty(image_shape, dtype=np.uint8)
+    p = np.rint(pixel_points(pts, dummy)).astype(np.int32)
+    p[..., 0] = np.clip(p[..., 0], 0, image_shape[1] - 1)
+    p[..., 1] = np.clip(p[..., 1], 0, image_shape[0] - 1)
+    return p, length
+
+
+def sample_hand_profile(image, position, *, table_palette=None, back_model=None, cached_coords=None):
+    """Return 1D (back_score, table_score) along the opponent's fixed hand scanline."""
+    if back_model is None:
+        back_model = sample_tile_back(image)
+    if table_palette is None:
+        table_palette = sample_table_palette_lab(image)
+    coords = cached_coords
+    if coords is None:
+        coords, _ = _build_scan_coords(image.shape, position)
+    pix = image[coords[..., 1], coords[..., 0]]
+    tm = table_pixel_mask(pix, image, table_palette_lab=table_palette, lab_tol=20.0)
+    bm = tile_back_mask(pix, back_model) & ~tm
+    return bm.mean(axis=1), tm.mean(axis=1)
+
+
+def _measure_slots(back_score, hand_slots, draw_slots):
+    occ = [float(back_score[c0:c1].mean()) for c0, c1 in hand_slots]
+    docc = {n: float(back_score[c0:c1].mean()) for n, (c0, c1) in draw_slots.items()}
+    return occ, docc
+
+
+def _detect_intact_count(occ, docc):
+    """Return N in {13, 10, 7, 4, 1} if slots 0..N-1 are all solidly occupied and the boundary
+    immediately past N is empty (ignoring far-away slots >= 11 where opponent avatars or
+    exposed melds may sit when N <= 7).
     """
-    if strip is None:return False
-    coords=strip['coords'];pixels=image[coords[:,:,1],coords[:,:,0]].astype(float)
-    b,g,r=[pixels[:,:,i] for i in range(3)]
-    table=(b>r*1.3)&(b>g*1.08)&(g>r*1.05)&(b>35)
-    vacant=(strip['occupied']&table).sum(axis=1)>=3
-    return bool(np.any(vacant[:-1]&vacant[1:]))
+    for n in VALID_HAND_COUNTS:
+        if not all(occ[k] >= 0.40 for k in range(n)):
+            continue
+        draw_full = docc[n] >= 0.35
+        if draw_full:
+            # Drawn tile spans slot n..n+1; check slots n+2 and n+3 (up to slot 10) are empty
+            # so neither a mid-hand single-slot gap (e.g. slot 3 empty with slots 4..12 full)
+            # nor far-away avatars/melds at slots 11..12 interfere.
+            hi = min(11, n + 4)
+            if any(occ[k] >= 0.30 for k in range(n + 2, hi)):
+                continue
+            return n, True
+        # No drawn tile: require slots n..n+2 (up to slot 10) immediately past the hand to be empty.
+        if n < 13 and occ[n] > 0.18:
+            continue
+        hi = min(11, n + 3)
+        if any(occ[k] >= 0.30 for k in range(n + 1, hi)):
+            continue
+        return n, False
+    return None, False
+
+
+def _detect_cold_tedashi(occ, docc):
+    """Fallback when attaching mid-tedashi before ever seeing an intact frame (e.g. frame 0 has 1 empty slot)."""
+    for n in VALID_HAND_COUNTS:
+        if docc[n] < 0.35:
+            continue
+        hi = min(11, n + 4)
+        if any(occ[k] >= 0.30 for k in range(n + 2, hi)):
+            continue
+        empties = [k for k in range(n) if occ[k] <= 0.18]
+        fulls = [k for k in range(n) if occ[k] >= 0.35]
+        if len(empties) == 1 and len(fulls) == n - 1:
+            return n, empties[0]
+    return None, None
+
+
+def tile_backs(image, position, base_count=None, *, table_palette=None, back_model=None):
+    """Compatibility helper returning approximate layout centers of visible concealed tile backs."""
+    bs, _ = sample_hand_profile(image, position, table_palette=table_palette, back_model=back_model)
+    hand_slots, draw_slots = _build_fixed_slots(position, len(bs))
+    occ, docc = _measure_slots(bs, hand_slots, draw_slots)
+    (x0, y0), (x1, y1), _, _ = SCAN_LINES[position]
+    total = max(1.0, float(np.hypot(x1 - x0, y1 - y0)))
+    pts = []
+    for k, (c0, c1) in enumerate(hand_slots):
+        if occ[k] >= 0.30:
+            t = 0.5 * (c0 + c1) / total
+            pts.append([float(x0 + (x1 - x0) * t), float(y0 + (y1 - y0) * t)])
+    n_det, has_draw = _detect_intact_count(occ, docc)
+    if n_det is not None and has_draw:
+        c0, c1 = draw_slots[n_det]
+        t = 0.5 * (c0 + c1) / total
+        pts.append([float(x0 + (x1 - x0) * t), float(y0 + (y1 - y0) * t)])
+    return sorted(pts, key=lambda c: c[0] if position == 'opposite' else c[1])
+
 
 class DiscardMotion:
-    def __init__(self):self.players={};self.events=[];self.serial=0;self.last_time=None
-    def update(self,image,at):
-        image,_=calibrate(image)
-        if getattr(self,"shape",None)!=image.shape:
-            self.players={};self.events=[];self.shape=image.shape
-        if self.last_time is not None and (at-self.last_time>4000 or at<self.last_time):self.players={}
-        gap=0 if self.last_time is None else at-self.last_time
-        self.last_time=at
-        for position in REGIONS:
-            state=self.players.setdefault(position,{'base':None,'seen':0,'draw':None})
-            reference=state['draw']['base'] if state['draw'] else state['base']
-            points=tile_backs(image,position,len(reference) if reference else None)
-            axis=0 if position=='opposite' else 1
-            points=sorted(points,key=lambda p:p[axis])
-            state=self.players.setdefault(position,{'base':None,'seen':0,'draw':None})
-            base=state['base'];draw=state['draw']
-            # Attach while a separated drawn tile is already visible. Waiting
-            # for a prior 13/10/7/4/1-tile frame lost entire opponent turns.
-            if not draw and base is None and len(points) in (2,5,8,11,14):
-                axis=0 if position=='opposite' else 1
-                extra=points[-1] if position=='left' else points[0]
-                row=points[:-1] if position=='left' else points[1:]
-                edge=max(p[axis] for p in row) if position=='left' else min(p[axis] for p in row)
-                if abs(extra[axis]-edge)>25:
-                    state['draw']={'at':at,'base':row,'extra':extra,'modes':set(),'interrupted':False,'strip':hand_strip(image,row,position),'tiles':remember_tiles(image,row,position)}
-                    continue
-            if draw:
-                positions=locate_tiles(image,draw.get('tiles'))
-                state['positions']=positions
-                # A completed call changes the concealed count. Do not keep
-                # matching the obsolete pre-call templates for 60 seconds.
-                # Require two matching complete reduced rows, not one animation.
-                reduced=(len(points) in (1,4,7,10,13) and
-                         abs(len(draw['base'])-len(points)) in (3,6,9,12) and
-                         (len(points)>len(draw['base']) or positions['complete']))
-                if reduced:
-                    previous=state.get('reducedRow')
-                    if previous and len(previous)==len(points) and all(near(p,points) for p in previous):
-                        state.update(base=points,seen=1,draw=None,
-                                     strip=hand_strip(image,points,position),
-                                     tiles=remember_tiles(image,points,position))
-                        state.pop('reducedRow',None)
-                        continue
-                    state['reducedRow']=points
-                else:state.pop('reducedRow',None)
-                # Normal capture cadence can exceed 350 ms. Only a real
-                # sampling break invalidates the observed position sequence.
-                if gap>700:draw['interrupted']=True
-                if at-draw['at']>60000:
-                    state.update(base=None,seen=0,draw=None);continue
-                original=draw['base'];extra=draw['extra']
-                strip=draw.get('strip')
-                if not positions['complete']:
-                    draw['interrupted']=True
-                    # Exclude unlocated/occluded cards, not every other visible
-                    # part of the hand. A table gap elsewhere remains evidence.
-                    if strip and draw.get('tiles'):
-                        occupied=strip['occupied'].copy();coords=strip['coords']
-                        for tile in positions['tiles']:
-                            if tile['status'] in ('visible','vacated'):continue
-                            x,y,w,h=draw['tiles']['tiles'][tile['index']]['box']
-                            occupied[(coords[:,:,0]>=x-8)&(coords[:,:,0]<=x+w+8)&(coords[:,:,1]>=y-8)&(coords[:,:,1]<=y+h+8)]=False
-                        strip={'coords':coords,'occupied':occupied}
-                    else:strip=None
-                intact=all(near(p,points) for p in original)
-                extra_present=near(extra,points)
-                if row_gap(image,strip):
-                    draw['modes'].add('tedashi')
-                    if 'event' not in draw:
-                        self.serial+=1
-                        draw['event']={'id':self.serial,'position':position,'mode':'tedashi','drawAt':draw['at'],'at':at,'source':'visible-tile-position-and-consolidation','drawCenter':extra,'handPositions':positions['tiles']}
-                        self.events.append(draw['event'])
-                # Only vacancies in the original row determine tedashi.
-                # The external draw gap, even while shrinking, is not a gap
-                # inside the original concealed hand.
-                if not intact:draw['interrupted']=True
-                settled=positions['complete'] and len(points)==len(original) and intact and not extra_present
-                if extra_present:draw.pop('completedAt',None)
-                if settled:
-                    draw.setdefault('completedAt',at)
-                if settled:
-                    mode='tedashi' if 'tedashi' in draw['modes'] else 'tsumogiri'
-                    if 'event' not in draw:
-                        self.serial+=1
-                        self.events.append({'id':self.serial,'position':position,'mode':mode,'drawAt':draw['at'],'at':draw['completedAt'],'source':'visible-tile-position-and-consolidation','drawCenter':extra,'handPositions':positions['tiles']})
-                    state.update(base=points,seen=1,draw=None,strip=hand_strip(image,points,position),tiles=remember_tiles(image,points,position))
+    """Tracks opponent concealed hand rows via fixed perspective slot occupancy."""
+
+    def __init__(self):
+        self.players = {}
+        self.events = []
+        self.serial = 0
+        self.last_time = None
+        self.shape = None
+        self._coords_cache = {}
+        self._slots_cache = {}
+        self._palette_cache = None
+        self._back_cache = None
+        self._model_frame_count = 0
+
+    def _emit(self, position, mode, at, draw_at, source, **extra):
+        self.serial += 1
+        ev = {
+            'id': self.serial,
+            'position': position,
+            'mode': mode,
+            'drawAt': draw_at,
+            'at': at,
+            'source': source,
+        }
+        ev.update(extra)
+        self.events.append(ev)
+        return ev
+
+    def _refresh_models(self, image):
+        if self._palette_cache is None or self._back_cache is None or (self._model_frame_count % 25 == 0):
+            self._palette_cache = sample_table_palette_lab(image)
+            self._back_cache = sample_tile_back(image)
+        self._model_frame_count += 1
+        return self._palette_cache, self._back_cache
+
+    def update(self, image, at):
+        image, _ = calibrate(image)
+        if self.shape != image.shape:
+            self.players = {}
+            self.events = []
+            self.shape = image.shape
+            self._coords_cache = {}
+            self._slots_cache = {}
+            for pos in SCAN_LINES:
+                coords, length = _build_scan_coords(image.shape, pos)
+                self._coords_cache[pos] = coords
+                self._slots_cache[pos] = _build_fixed_slots(pos, length)
+            self._palette_cache = None
+            self._back_cache = None
+            self._model_frame_count = 0
+        if self.last_time is not None and at < self.last_time:
+            self.players = {}
+        self.last_time = at
+
+        table_palette, back_model = self._refresh_models(image)
+
+        for position in SCAN_LINES:
+            st = self.players.setdefault(
+                position,
+                {
+                    'hand_n': None,
+                    'base_occ': None,
+                    'n_cand': None,
+                    'n_streak': 0,
+                    'draw_at': None,
+                    'draw_had_gap': False,
+                    'gap_active': False,
+                    'gap_clear_streak': 0,
+                    'gap_slot': None,
+                    'gap_streak': 0,
+                    'tsumo_streak': 0,
+                    'last_tedashi_at': -1e12,
+                    'last_tsumogiri_at': -1e12,
+                    'last_intact_at': None,
+                },
+            )
+            bs, _ = sample_hand_profile(
+                image,
+                position,
+                table_palette=table_palette,
+                back_model=back_model,
+                cached_coords=self._coords_cache[position],
+            )
+            hand_slots, draw_slots = self._slots_cache[position]
+            occ, docc = _measure_slots(bs, hand_slots, draw_slots)
+
+            # 1) Check if the hand is in a clean intact state for a valid count N in {13,10,7,4,1}.
+            det_n, det_has_draw = _detect_intact_count(occ, docc)
+            if det_n is not None:
+                if st['hand_n'] is None:
+                    st['hand_n'] = det_n
+                    st['base_occ'] = occ[:det_n]
+                    st['n_cand'] = None
+                    st['n_streak'] = 0
+                elif det_n != st['hand_n']:
+                    # Shrinking hand_n (after a call: 13->10->7->4->1) must only occur on a clean
+                    # non-draw consolidated hand held for >=4 frames, so a 2-frame arm occlusion
+                    # over upper slots can NEVER shrink hand_n or corrupt base_occ!
+                    # Growing hand_n (new round: e.g. 7->13) confirms in 2 clean intact frames.
+                    can_switch = (det_n > st['hand_n']) or (not det_has_draw)
+                    req_streak = 2 if det_n > st['hand_n'] else 4
+                    if can_switch:
+                        if st['n_cand'] == det_n:
+                            st['n_streak'] += 1
+                            if st['n_streak'] >= req_streak:
+                                st.update(
+                                    hand_n=det_n,
+                                    base_occ=occ[:det_n],
+                                    n_cand=None,
+                                    n_streak=0,
+                                    draw_at=at if det_has_draw else None,
+                                    draw_had_gap=False,
+                                    gap_active=False,
+                                    gap_clear_streak=0,
+                                    gap_slot=None,
+                                    gap_streak=0,
+                                    tsumo_streak=0,
+                                    last_intact_at=at,
+                                )
+                                continue
+                        else:
+                            st['n_cand'] = det_n
+                            st['n_streak'] = 1
+                    else:
+                        st['n_cand'] = None
+                        st['n_streak'] = 0
+                else:
+                    st['n_cand'] = None
+                    st['n_streak'] = 0
+            else:
+                st['n_cand'] = None
+                st['n_streak'] = 0
+
+            n = st['hand_n']
+            if n is None:
+                # Cold-start mid-tedashi fallback (e.g. burst starts on an already-vacated slot).
+                cold_n, cold_slot = _detect_cold_tedashi(occ, docc)
+                if cold_n is not None:
+                    if st['gap_slot'] == cold_slot:
+                        st['gap_streak'] += 1
+                    else:
+                        st['gap_slot'] = cold_slot
+                        st['gap_streak'] = 1
+                    if st['gap_streak'] >= 2 and not st['gap_active'] and (at - st['last_tedashi_at']) >= 900:
+                        self._emit(position, 'tedashi', at, at - 400, f'slot-{cold_slot}-vacated')
+                        st['gap_active'] = True
+                        st['last_tedashi_at'] = at
                 continue
-            if base and state['seen']>=1 and len(points)==len(base)+1 and all(near(p,points) for p in base):
-                extra=[p for p in points if not near(p,base)]
-                if len(extra)==1:
-                    axis=0 if position=='opposite' else 1
-                    edge=min(p[axis] for p in base) if position!='left' else max(p[axis] for p in base)
-                    offset=extra[0][axis]-edge
-                    if (offset<-25 if position!='left' else offset>25):
-                        state['draw']={'at':at,'base':base,'extra':extra[0],'modes':set(),'interrupted':False,'strip':state.get('strip') or hand_strip(image,base,position),'tiles':state.get('tiles') or remember_tiles(image,base,position)};continue
-            if len(points) in (1,4,7,10,13):
-                stable=base and len(base)==len(points) and all(near(p,points) for p in base)
-                state.update(base=points,seen=state['seen']+1 if stable else 1,strip=hand_strip(image,points,position),tiles=remember_tiles(image,points,position))
-            else:state.update(base=None,seen=0)
-        self.events=[e for e in self.events if at-e['at']<10000][-24:]
+
+            base_occ = st['base_occ']
+            draw_occ = docc[n]
+            has_draw = draw_occ >= 0.22
+
+            # Track draw start when the fixed draw slot N is occupied.
+            if has_draw:
+                if st['draw_at'] is None or (at - st['draw_at']) > 60000:
+                    st['draw_at'] = at
+                    st['draw_had_gap'] = False
+                st['tsumo_streak'] = 0
+
+            # Evaluate occupancy drop on the N fixed original hand slots (0..N-1).
+            dropped = []
+            for k in range(n):
+                bval = base_occ[k] if base_occ is not None and k < len(base_occ) else 0.70
+                if occ[k] <= 0.18 or (bval - occ[k] >= 0.32 and occ[k] <= 0.65):
+                    dropped.append(k)
+
+            # ARM / HAND OCCLUSION GUARD: >=2 original slots dropped -> occluded frame, discard completely!
+            if len(dropped) >= 2:
+                st['tsumo_streak'] = 0
+                continue
+
+            # --- Tedashi Detection: exactly ONE fixed original slot vacated WHILE drawn tile sits in draw slot ---
+            # Physical rule: after a normal draw, a real tedashi leaves the drawn tile sitting in draw_slot[N]
+            # (`has_draw == True`) during the 400-600ms consolidation gap. When `has_draw == False` (draw slot
+            # already emptied by a tsumogiri), a single darkened outer slot is just a thumb/finger passing over
+            # the edge of the hand during tsumogiri! (Post-CHI/PENG discards with no draw are deterministically
+            # marked as tedashi by game rules in terminal-log.mjs / discard-evidence.mjs.)
+            if len(dropped) == 1:
+                if not has_draw:
+                    st['gap_slot'] = None
+                    st['gap_streak'] = 0
+                    st['tsumo_streak'] = 0
+                    continue
+                slot = dropped[0]
+                st['gap_clear_streak'] = 0
+                st['tsumo_streak'] = 0
+                if st['gap_slot'] == slot:
+                    st['gap_streak'] += 1
+                else:
+                    st['gap_slot'] = slot
+                    st['gap_streak'] = 1
+                if st['gap_streak'] >= 2:
+                    if st['draw_at'] is not None:
+                        st['draw_had_gap'] = True
+                    if not st['gap_active'] and (at - st['last_tedashi_at']) >= 900:
+                        last_intact = st['last_intact_at']
+                        if st['draw_at'] is not None:
+                            draw_at = st['draw_at']
+                        elif last_intact is not None and 0 <= (at - last_intact) <= 2500:
+                            draw_at = last_intact
+                        else:
+                            draw_at = at - 400
+                        self._emit(position, 'tedashi', at, draw_at, f'slot-{slot}-vacated')
+                        st['gap_active'] = True
+                        st['last_tedashi_at'] = at
+                continue
+
+            # --- All N original slots intact (len(dropped) == 0) ---
+            st['gap_slot'] = None
+            st['gap_streak'] = 0
+            st['gap_clear_streak'] += 1
+            if st['gap_clear_streak'] >= 2:
+                st['gap_active'] = False
+
+            # Explicit tsumogiri: draw slot N returned to empty while all N original slots stayed intact
+            # for >=2 consecutive frames and no slot vacancy occurred during this draw cycle.
+            if not has_draw and draw_occ <= 0.18 and st['draw_at'] is not None:
+                if not st['draw_had_gap']:
+                    st['tsumo_streak'] += 1
+                    if st['tsumo_streak'] >= 2:
+                        if (at - st['last_tedashi_at']) >= 900 and (at - st['last_tsumogiri_at']) >= 900:
+                            self._emit(position, 'tsumogiri', at, st['draw_at'], 'draw-slot-cleared')
+                            st['last_tsumogiri_at'] = at
+                        st['draw_at'] = None
+                        st['draw_had_gap'] = False
+                        st['tsumo_streak'] = 0
+                else:
+                    st['draw_at'] = None
+                    st['draw_had_gap'] = False
+                    st['tsumo_streak'] = 0
+
+            # Gentle baseline EMA when completely intact and not occluded.
+            if not has_draw and draw_occ <= 0.18 and not st['gap_active']:
+                st['last_intact_at'] = at
+                if st['base_occ'] is None or len(st['base_occ']) != n:
+                    st['base_occ'] = occ[:n]
+                else:
+                    st['base_occ'] = [0.85 * b + 0.15 * o for b, o in zip(st['base_occ'], occ[:n])]
+
+        self.events = [e for e in self.events if at - e['at'] < 10000][-24:]
         return list(self.events)

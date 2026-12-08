@@ -27,10 +27,10 @@ def configure_decoder_workers(workers=0):
     if _decode_pool is not None:_decode_pool.shutdown(wait=True)
     _decode_pool=ThreadPoolExecutor(max_workers=workers) if workers else None
 
-def _parallel_decode(image):
+def _parallel_decode(image,min_edge=12):
     if not hasattr(_decode_threads,'detector'):
         _decode_threads.detector=cv2.aruco.ArucoDetector(DICTIONARY,PARAMS)
-    return decode(image,_decode_threads.detector)
+    return decode(image,_decode_threads.detector,min_edge=min_edge)
 
 def tile_label(tile):
     if tile[0]=='Z':return ['东','南','西','北','白','发','中'][int(tile[1])-1]
@@ -70,24 +70,26 @@ def tile_image(index):
     draw_label(face,TILES[index],(2,54,50,72),11)
     return face
 
-def decode(image,detector=None):
+def decode(image,detector=None,*,min_edge=12):
     corners,ids,rejected=(DETECTOR if detector is None else detector).detectMarkers(image)
     if ids is None:return []
     return [{'tile':TILES[int(i)],'id':int(i),'corners':c[0].tolist()}
             for i,c in zip(ids.flatten(),corners)
             if 0<=int(i)<len(TILES)
-            and min(np.linalg.norm(c[0]-np.roll(c[0],1,axis=0),axis=1))>=12]
+            and min(np.linalg.norm(c[0]-np.roll(c[0],1,axis=0),axis=1))>=min_edge]
 
-def decode_fast(image,*,color_image=None,offset=(0,0)):
+def decode_fast(image,*,color_image=None,offset=(0,0),scale=(1.0,1.0)):
     """Single-pass grayscale ArUco decode with one color_check per hit.
 
     Fast path for full regions; any missed white face outline is retried on
     its tight single-tile crop via decode_consensus().
     """
+    sx,sy=scale
+    min_edge=12*min(sx,sy)
     gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY) if image.ndim==3 else image
     src_color=color_image if color_image is not None else (image if image.ndim==3 else None)
     ox,oy=offset
-    hits=_parallel_decode(gray)
+    hits=_parallel_decode(gray,min_edge)
     result=[]
     for hit in hits:
         item={**hit,'recognition':marker_quality(gray,hit)}
@@ -97,21 +99,25 @@ def decode_fast(image,*,color_image=None,offset=(0,0)):
         result.append(item)
     return result
 
-def decode_consensus(image,*,color_image=None,offset=(0,0)):
+def decode_consensus(image,*,color_image=None,offset=(0,0),scale=(1.0,1.0)):
     """Exact codes across thresholds; reject conflicting IDs at one position."""
+    sx,sy=scale
+    smin=min(sx,sy)
+    min_edge=12*smin
+    block_size=max(3,int(round(15*smin))|1)
     gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY) if image.ndim==3 else image
     src_color=color_image if color_image is not None else (image if image.ndim==3 else None)
     ox,oy=offset
-    adaptive=cv2.adaptiveThreshold(gray,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,cv2.THRESH_BINARY,15,4)
+    adaptive=cv2.adaptiveThreshold(gray,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,cv2.THRESH_BINARY,block_size,4)
     variants=[gray,adaptive]+[cv2.threshold(gray,t,255,cv2.THRESH_BINARY)[1] for t in (140,180,210,230)]
     groups=[]
-    results=_decode_pool.map(_parallel_decode,variants) if _decode_pool else map(_parallel_decode,variants)
+    results=_decode_pool.map(lambda v:_parallel_decode(v,min_edge),variants) if _decode_pool else map(lambda v:_parallel_decode(v,min_edge),variants)
     for hits in results:
         for tile in hits:
             center=np.mean(tile['corners'],axis=0)
             cx,cy=map(float,center)
             group=next((g for g in groups if
-                (float(g['center'][0])-cx)**2+(float(g['center'][1])-cy)**2<36),None)
+                ((float(g['center'][0])-cx)/sx)**2+((float(g['center'][1])-cy)/sy)**2<36),None)
             if group is None:
                 group={'center':center,'hits':[]};groups.append(group)
             group['hits'].append(tile)

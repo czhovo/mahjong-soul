@@ -11,10 +11,11 @@ from settlement_vision import templates as white_templates,white,normalize
 ROOT=Path(__file__).parent
 
 def public_counters(image):
+    sx,sy=scale_of(image);area_scale=sx*sy
     refs=white_templates('w');values={}
     for name,(x0,y0,x1,y1) in {'riichi_sticks':(79,124,117,158),'honba':(179,124,217,158)}.items():
         binary=white(crop_native(image,(x0,y0,x1,y1)));_,_,stats,_=cv2.connectedComponentsWithStats(binary)
-        boxes=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>8 and s[3]>=10)
+        boxes=sorted(tuple(s[:4]) for s in stats[1:] if s[4]>8*area_scale and s[3]>=10*sy)
         digits=[]
         for x,y,w,h in boxes:
             sample=normalize(binary[y:y+h,x:x+w]);ranked=sorted((float(np.mean(abs(sample-ref))),digit) for digit,ref in refs.items())
@@ -49,10 +50,11 @@ def cyan(image):
     hsv=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)
     return cv2.inRange(hsv,np.array([65,35,100]),np.array([110,255,255]))
 
-def read_number(crop,templates,min_margin=.015,variants=None,*,max_error=.34):
+def read_number(crop,templates,min_margin=.015,variants=None,*,max_error=.34,scale=(1.0,1.0)):
+    sx,sy=scale
     binary=cyan(crop)
     count,labels,stats,centroids=cv2.connectedComponentsWithStats(binary)
-    boxes=sorted([tuple(s[:4]) for s in stats[1:] if s[4]>=5 and s[3]>=6])
+    boxes=sorted([tuple(s[:4]) for s in stats[1:] if s[4]>=5*sx*sy and s[3]>=6*sy])
     digits=[]
     for x,y,w,h in boxes:
         sample=normalized(binary[y:y+h,x:x+w])
@@ -100,6 +102,92 @@ def read_round(image,*,include_seats=True):
             wind_scores.append((float(np.mean(abs(wind_sample-template))),n))
     wind_scores.sort()
     wind=wind_scores[0][1] if wind_scores and wind_scores[0][0]<.34 and wind_scores[1][0]-wind_scores[0][0]>.015 else None
-    return {'remaining':read_number(crop_native(image,(677,335,711,355)),templates,min_margin=.04,variants=variants),
-            'hand_number':read_number(crop_native(image,(678,309,693,329)),hand_templates,variants=hand_variants,max_error=.4),
+    scale=scale_of(image)
+    return {'remaining':read_number(crop_native(image,(677,335,711,355)),templates,min_margin=.04,variants=variants,scale=scale),
+            'hand_number':read_number(crop_native(image,(678,309,693,329)),hand_templates,variants=hand_variants,max_error=.4,scale=scale),
             'wind':wind,'wind_candidates':wind_scores,'counters':public_counters(image),'seat_identity':read_seats(image) if include_seats else {},'turn':read_turn(image),'verified':False}
+
+
+class RoundSeatCache:
+    """Monotonic round-to-seat cache immune to transient animation OCR glitches."""
+
+    def __init__(self,*,min_rebind_frames=4,min_rebind_seconds=1.0):
+        self.min_rebind_frames=min_rebind_frames
+        self.min_rebind_seconds=min_rebind_seconds
+        self.reset()
+
+    def reset(self):
+        self.seat_key=None
+        self.seat_map=None
+        self.rebind=None
+
+    def resolve(self,key,valid_key,has_visible_hand,read_identity,*,now=None):
+        from time import perf_counter
+        sanma_mode=bool(key[0])
+        players=3 if sanma_mode else 4
+        same=(self.seat_key is not None
+              and key[0]==self.seat_key[0]
+              and any(v is not None for v in key[1:])
+              and all(v is None or v==old for v,old in zip(key[1:],self.seat_key[1:])))
+        if same:
+            self.rebind=None
+            return self.seat_map
+        if not has_visible_hand():
+            self.rebind=None
+            return {'verified':False,'reason':'no-visible-hand'}
+        identity=read_identity()
+        if not identity.get('verified'):
+            self.rebind=None
+            return identity
+        if self.seat_key is None:
+            self.rebind=None
+            if valid_key:
+                self.seat_key,self.seat_map=key,identity
+            return identity
+        # All three round counters occluded (None, None, None) during an overlay
+        # with unchanged visible dealer marker: keep verified seats without touching seat_key.
+        if all(v is None for v in key[1:]) and identity.get('seats')==self.seat_map.get('seats'):
+            self.rebind=None
+            return identity
+        if not valid_key:
+            self.rebind=None
+            return {
+                'verified':False,
+                'reason':'incomplete-round-transition',
+                'previousRound':list(self.seat_key[1:]),
+                'observedRound':list(key[1:]),
+                'observedSeats':identity.get('seats'),
+            }
+        _,old_wind,old_hand,old_honba=self.seat_key
+        old_seats=self.seat_map.get('seats') or {}
+        new_seats=identity.get('seats') or {}
+        repeat=(key[1]==old_wind and key[2]==old_hand and key[3]==old_honba+1
+                and new_seats==old_seats)
+        advanced=(key[1:3]==(old_wind+(old_hand==players),old_hand%players+1)
+                  and key[3] in (0,old_honba+1))
+        rotated=(bool(old_seats) and new_seats.keys()==old_seats.keys() and all(
+            new_seats.get(p)==(3 if (sanma_mode and s==3) else (s-1)%players)
+            for p,s in old_seats.items()
+        ))
+        if repeat or (advanced and rotated):
+            self.rebind=None
+            self.seat_key,self.seat_map=key,identity
+            return identity
+        ts=perf_counter() if now is None else now
+        sig=(key,tuple(sorted(new_seats.items())))
+        if self.rebind is None or self.rebind['sig']!=sig:
+            self.rebind={'sig':sig,'frames':1,'since':ts}
+        else:
+            self.rebind['frames']+=1
+        if self.rebind['frames']>=self.min_rebind_frames and (ts-self.rebind['since'])>=self.min_rebind_seconds:
+            self.rebind=None
+            self.seat_key,self.seat_map=key,identity
+            return identity
+        reason='dealer-not-rotated' if (advanced and not rotated) else 'unconfirmed-round-jump'
+        return {
+            'verified':False,
+            'reason':reason,
+            'previousRound':list(self.seat_key[1:]),
+            'observedRound':list(key[1:]),
+            'observedSeats':identity.get('seats'),
+        }

@@ -144,12 +144,14 @@ def read_kita_region(image, box, native_image=None, scale=(1,1)):
     """Read original pixels directly; keep unreadable north unknown."""
     from recognize_coded_frame import region
     def read(pixels, bounds):
-        found=region(pixels,bounds,check_faces=True)
+        found=region(pixels,bounds,check_faces=True,use_table_diff=True)
         tiles=found['tiles']
         good=found['complete'] and not found.get('rejected') and len(tiles)<=4 and all(t['tile']=='Z4' for t in tiles)
+        from tile_back_model import sample_tile_back,tile_back_mask
         x0,y0,x1,y1=bounds
-        hsv=cv2.cvtColor(crop_native(pixels,(x0,y0,x1,y1)),cv2.COLOR_BGR2HSV)
-        base=((hsv[:,:,0]>=12)&(hsv[:,:,0]<=35)&(hsv[:,:,1]>140)&(hsv[:,:,2]>120)).astype(np.uint8)
+        crop=crop_native(pixels,(x0,y0,x1,y1))
+        back_model=sample_tile_back(pixels)
+        base=tile_back_mask(crop,back_model).astype(np.uint8)
         _,_,stats,_=cv2.connectedComponentsWithStats(base)
         sx,sy=scale_of(pixels)
         bases=[s for s in stats[1:] if s[4]>=20*sx*sy and s[2]>=10*sx]

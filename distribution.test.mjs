@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readdir,readFile,access} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {parseResidentArgs} from './resident.mjs';
 import {DEFAULT_EXECUTABLE} from './engine-builds.mjs';
@@ -21,18 +21,24 @@ test('public distribution excludes private screenshots, fixtures, game bundles, 
   await assert.rejects(access(join(root,path)),{code:'ENOENT'});
 });
 
-test('all local JS imports in the distribution exist and stay within repository',async()=>{
- for(const name of await readdir(root))if(name.endsWith('.mjs')){
-  const code=await readFile(join(root,name),'utf8');
-  for(const match of code.matchAll(/(?:from\s*|import\s*\()['"](\.{1,2}\/[^'"]+\.mjs)['"]/g)){
-   assert.ok(!match[1].startsWith('../'),'External development import: '+name+' -> '+match[1]);
-   await access(join(root,match[1]));
+test('all local JS imports in root and ui/ exist and stay within repository',async()=>{
+ const checkDir=async(dir)=>{
+  for(const name of await readdir(dir))if(name.endsWith('.mjs')){
+   const file=join(dir,name);
+   const code=await readFile(file,'utf8');
+   for(const match of code.matchAll(/(?:from\s*|import\s*\()['"](\.{1,2}\/[^'"]+\.mjs)['"]/g)){
+    const target=resolve(dir,match[1]);
+    assert.ok(target.startsWith(resolve(root)),'External development import: '+file+' -> '+match[1]);
+    await access(target);
+   }
   }
- }
+ };
+ await checkDir(root);
+ await checkDir(join(root,'ui'));
 });
 
-test('default engine is v111 and v15 CLI arguments work as expected',()=>{
- assert.match(DEFAULT_EXECUTABLE,/v111-5p5/);
+test('default engine is v119 and v16 CLI arguments work as expected',()=>{
+ assert.match(DEFAULT_EXECUTABLE,/v119-5p5/);
  assert.equal(parseResidentArgs(['-b']).briefPostMatch,true);
  assert.equal(parseResidentArgs(['-g']).goldRoom,true);
  assert.equal(parseResidentArgs(['-t']).jadeRoom,true);
@@ -46,28 +52,34 @@ test('default engine is v111 and v15 CLI arguments work as expected',()=>{
 });
 
 test('runtime does not require development machine user or Python paths',async()=>{
- for(const name of await readdir(root))if(/\.(mjs|py|ps1|ahk)$/.test(name)&&name!=='distribution.test.mjs'){
-  const code=await readFile(join(root,name),'utf8');
-  assert.ok(!/[A-Z]:[/\\](?:Users|ProgramData)[/\\]|[A-Z]:[/\\]SteamLibrary|20888|anaconda3/i.test(code),name);
- }
+ const scanDir=async(dir)=>{
+  for(const name of await readdir(dir))if(/\.(mjs|py|ps1|ahk)$/.test(name)&&name!=='distribution.test.mjs'){
+   const code=await readFile(join(dir,name),'utf8');
+   assert.ok(!/[A-Z]:[/\\](?:Users|ProgramData)[/\\]|[A-Z]:[/\\]SteamLibrary|20888|anaconda3/i.test(code),join(dir,name));
+  }
+ };
+ await scanDir(root);
+ await scanDir(join(root,'ui'));
 });
 
-test('required calibrated digit templates are shipped separately from logs',async()=>{
+test('required calibrated digit and empty-table templates are shipped separately from logs',async()=>{
  for(const name of ['visible-wall-digit-5.png','visible-wall-digit-5b.png','visible-wall-digit-6.png','visible-wall-digit-6-0.png','visible-wall-digit-6-1.png','visible-wall-digit-8.png','visible-wall-digit-3.png','visible-hand-digit-4.png'])
   await access(join(root,'templates/digits',name));
+ await access(join(root,'templates/empty-table-ref.png'));
 });
 
-test('release manifest pins v111 & v21 engines and verified runtime helpers',async()=>{
+test('release manifest pins v119 & v25 engines and verified runtime helpers',async()=>{
  const manifest=JSON.parse(await readFile(join(root,'release-manifest.json'),'utf8'));
  const pins=JSON.parse(await readFile(join(root,'engine-pins.json'),'utf8'));
- assert.equal(manifest.controller,'v15');
- assert.equal(manifest.recognize,'v7');
+ assert.equal(manifest.controller,'v16');
+ assert.equal(manifest.recognize,'v9');
  assert.equal(manifest.execute,'v4');
- assert.equal(JSON.parse(await readFile(join(root,'package.json'),'utf8')).version,'15.0.0');
+ assert.equal(JSON.parse(await readFile(join(root,'package.json'),'utf8')).version,'16.0.0');
  assert.equal(manifest.engines.length,6);
  for(const entry of manifest.engines){
-  const releaseKey=entry.players===3?'v21':'v111';
-  assert.equal(entry.sha256,pins[releaseKey][entry.profile]);
+  const groupKey=entry.players===3?'tingyuan':'tingfeng';
+  const releaseKey=entry.players===3?'v25':'v119';
+  assert.equal(entry.sha256,pins[groupKey][releaseKey][entry.profile]);
  }
  assert.equal(manifest.pointer.length,2);
  for(const entry of manifest.pointer){

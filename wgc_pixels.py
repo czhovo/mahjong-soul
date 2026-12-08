@@ -46,7 +46,10 @@ class WgcPixels:
         if self.capacity<capacity:
             self.buffer=c.create_string_buffer(capacity);self.capacity=capacity
         fields=[c.c_int() for _ in range(6)];stamp=c.c_longlong()
-        if not self.lib.wgc_grab(self.handle,self.buffer,self.capacity,*[c.byref(v) for v in fields],c.byref(stamp),2500):raise self.error()
+        if not self.lib.wgc_grab(self.handle,self.buffer,self.capacity,*[c.byref(v) for v in fields],c.byref(stamp),2500):
+            err=self.error()
+            self.close()
+            raise err
         width,height,x,y,cw,ch=[v.value for v in fields]
         image=Image.frombuffer('RGB',(width,height),memoryview(self.buffer)[:width*height*4],'raw','BGRX',0,1)
         self.source_timestamp=stamp.value

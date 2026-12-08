@@ -24,7 +24,8 @@ class ResultPageArchive:
   path=Path(page.get('screenshot',''))
   if page.get('kind')!='match-result' or not path.is_file() or path.parent.resolve()!=(self.root/'saved-match-results').resolve():return
   self.active=('match-result',path)
-  self.stamp=path.name.split('_终局_',1)[0]
+  prefix=path.name.split('_终局_',1)[0]
+  self.stamp=prefix.split('_[',1)[0]
   self.last_match_seen=captured_at
   self.match_finalized=bool(page.get('archiveFinalized'))
   if self.match_finalized:self.final_page=dict(page)
@@ -36,9 +37,11 @@ class ResultPageArchive:
    # The rank screen was positively identified on this very frame. Without
    # the local nickname, no score row can be attributed to this player.
    page={'kind':'match-result','complete':False,'rank':None,'points':None,'ptChange':None}
+  account=self.nickname.text if self.nickname is not None else None
+  if account:page={**page,'account':account}
   directory=self.root/'saved-match-results';directory.mkdir(parents=True,exist_ok=True)
   self.stamp=screenshot_time(captured_at)
-  path=directory/result_filename(self.stamp,page)
+  path=directory/result_filename(self.stamp,page,account=account)
   ok,data=cv2.imencode('.png',native)
   if not ok:raise ValueError('Final match screenshot encoding failed')
   temporary=path.with_suffix('.png.tmp');temporary.write_bytes(data.tobytes());temporary.replace(path)
@@ -52,8 +55,10 @@ class ResultPageArchive:
   if page['complete']:
    image,_=calibrate(frame)
    page={**page,'yakuSuffix':read_yaku(image,page)}
+  account=self.nickname.text if self.nickname is not None else None
+  if account:page={**page,'account':account}
   directory=self.root/'saved-win-settlements';directory.mkdir(parents=True,exist_ok=True)
-  path=directory/result_filename(screenshot_time(stamp),page)
+  path=directory/result_filename(screenshot_time(stamp),page,account=account)
   ok,data=cv2.imencode('.png',frame)
   if not ok:raise ValueError('Win screenshot encoding failed')
   temporary=path.with_suffix('.png.tmp');temporary.write_bytes(data.tobytes());temporary.replace(path)

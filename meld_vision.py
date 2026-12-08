@@ -1,41 +1,63 @@
 from native_layout import pixel_points
+from tile_back_model import sample_tile_back,is_tile_back_patch
 """Group visible own chi/pung faces. Kongs require their separate four-face evidence."""
 import numpy as np
 import cv2
 
 def concealed_kongs(image,faces,position):
-    """Two equal upright faces bracketed by independently visible orange backs.
+    """Two equal upright faces bracketed by independently visible tile backs.
 
     A matching pair alone is never enough. Test the projected marker polygon
-    at BOTH neighbouring tile positions, excluding any decoded face there.
+    at BOTH neighbouring tile positions, excluding any decoded face there and
+    rejecting end-of-hand revealed-hand rows that spill into the meld ROI.
     """
     if len(faces)<2:return []
+    back_model=sample_tile_back(image)
     result=[];used=set()
     axis=1 if position in ('left','right') else 0
     for i,a in enumerate(faces):
         if i in used:continue
         edge=np.asarray(a['corners'][1])-a['corners'][0]
         if abs(edge[axis])<=2*abs(edge[1-axis]):continue
+        span_a=float(np.linalg.norm(edge))
         for j,b in enumerate(faces):
             if j<=i or j in used or normalized(a['tile'])!=normalized(b['tile']):continue
             d=np.asarray(b['center'])-a['center']
-            if not 20<=abs(d[axis])<=(70 if position=='self' else 50) or abs(d[1-axis])>max(12,.4*abs(d[axis])):continue
+            step=abs(float(d[axis]))
+            lateral_ratio=.42 if position in ('left','right') else .28
+            if not 20<=step<=(70 if position=='self' else 50) or abs(float(d[1-axis]))>max(8,lateral_ratio*step):continue
             edge_b=np.asarray(b['corners'][1])-b['corners'][0]
             if abs(edge_b[axis])<=2*abs(edge_b[1-axis]):continue
+            span_b=float(np.linalg.norm(edge_b))
+            if span_a<=0 or span_b<=0 or not 0.80<=span_a/span_b<=1.25:continue
+            tile_span=(span_a+span_b)/2.0
+            if not 0.70*tile_span<=step<=1.65*tile_span:continue
+            # Reject end-of-hand revealed-hand tiles spilling into the meld ROI:
+            # a real concealed kong's 2 upright faces are NOT embedded in a contiguous row of >=5 upright faces.
+            aligned=[t for t in faces if abs(float(t['center'][1-axis])-float(a['center'][1-axis]))<=max(12,.40*step)]
+            if len(aligned)>=5:
+                coords=sorted(float(t['center'][axis]) for t in aligned)
+                # Count the longest contiguous run containing a and b.
+                run=1;max_run=1
+                for k in range(1,len(coords)):
+                    if coords[k]-coords[k-1]<=1.45*step:
+                        run+=1;max_run=max(max_run,run)
+                    else:
+                        run=1
+                if max_run>=5:continue
             backs=[(a,-d),(b,d)];valid=True;centers=[]
+            min_clear=max(15.0,0.65*step)
             for face,shift in backs:
                 center=np.asarray(face['center'])+shift
-                if any(np.linalg.norm(np.asarray(t['center'])-center)<15 for t in faces):valid=False;break
+                if any(np.linalg.norm(np.asarray(t['center'])-center)<min_clear for t in faces):valid=False;break
                 poly=pixel_points(np.float32(face['corners'])+shift,image)
                 if np.any(poly<0) or np.any(poly[:,0]>=image.shape[1]) or np.any(poly[:,1]>=image.shape[0]):valid=False;break
                 patch=cv2.warpPerspective(image,cv2.getPerspectiveTransform(poly.astype(np.float32),np.float32([[0,0],[19,0],[19,19],[0,19]])),(20,20))
-                patch=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
-                orange=(patch[:,:,0]>=8)&(patch[:,:,0]<=30)&(patch[:,:,1]>130)&(patch[:,:,2]>140)
-                if orange.mean()<.85:valid=False;break
+                if not is_tile_back_patch(patch,back_model):valid=False;break
                 centers.append(center.tolist())
             if valid:
                 result.append({'kind':'ANGANG','tiles':[a['tile'],b['tile'],normalized(a['tile']),normalized(a['tile'])],'calledIndex':None,'fromRelative':None,
-                    'centers':[centers[0],a['center'],b['center'],centers[1]],'evidence':'two matching faces and two orange backs','face_indices':[i,j]})
+                    'centers':[centers[0],a['center'],b['center'],centers[1]],'evidence':'two matching faces and two tile backs','face_indices':[i,j]})
                 used.update((i,j));break
     return result
 

@@ -28,13 +28,14 @@ def score_templates():
     return {str(n):normalized(mask(atlas[46:69,28+14*n:42+14*n])) for n in range(10)}
 
 def read_scores(image):
-    sx,sy=scale_of(image)
+    sx,sy=scale_of(image);area_scale=sx*sy
     templates=score_templates()
     result={}
     for seat,(x0,y0,x1,y1,turns) in REGIONS.items():
+        sw,sh=(sy,sx) if turns%2 else (sx,sy)
         crop=np.rot90(crop_native(image,(x0,y0,x1,y1)),turns).copy();binary=mask(crop)
         count,labels,stats,centroids=cv2.connectedComponentsWithStats(binary)
-        boxes=sorted([tuple(s[:4]) for s in stats[1:] if s[4]>=5 and s[3]>=7])
+        boxes=sorted([tuple(s[:4]) for s in stats[1:] if s[4]>=5*area_scale and s[3]>=7*sh])
         if boxes:
             typical=float(np.median([b[2] for b in boxes]))
             split=[]
@@ -51,9 +52,9 @@ def read_scores(image):
             sample=normalized(binary[y:y+h,x:x+w])
             scores=sorted((float(np.mean(np.abs(sample-t))),n) for n,t in templates.items())
             digits.append({'digit':scores[0][1],'error':scores[0][0],'margin':scores[1][0]-scores[0][0]})
-        signs=[s for s in stats[1:] if s[4]>=3 and s[2]>=3 and s[3]<=5]
+        signs=[s for s in stats[1:] if s[4]>=3*area_scale and s[2]>=3*sw and s[3]<=5*sh]
         digit_mid=float(np.median([y+h/2 for x,y,w,h in boxes])) if boxes else 0
-        negative=bool(boxes and any(s[0]+s[2]<=boxes[0][0] and abs(s[1]+s[3]/2-digit_mid)<5 for s in signs))
+        negative=bool(boxes and any(s[0]+s[2]<=boxes[0][0] and abs(s[1]+s[3]/2-digit_mid)<5*sh for s in signs))
         accepted=1<=len(digits)<=6 and all(d['error']<.28 and d['margin']>.025 for d in digits)
         value=int(''.join(d['digit'] for d in digits))*(-1 if negative else 1) if accepted else None
         if value is not None and value%100:value=None

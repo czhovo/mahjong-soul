@@ -1,3 +1,4 @@
+import {release as osRelease} from 'node:os';
 import {searchSummary} from './decision-telemetry.mjs';
 import {GAME,remainingHands,waitPositions} from './game-rules.mjs';
 import {reportSavedScreenshot} from './screenshot-log.mjs';
@@ -5,6 +6,15 @@ import {reportMatchResult} from './match-result-log.mjs';
 import {waitDetails} from './wait-details.mjs';
 import {metricsText} from './decision-metrics.mjs';
 import {roundIdentity} from './round-boundary.mjs';
+import {buildLiveThoughtPayload,buildActionOffers} from './ui/live-analysis.mjs';
+
+export const UI_EVENT_PREFIX='__TINGFENG_UI_EVENT__:';
+export function emitUiEvent(type,payload){
+ if(process.env.MAJSOUL_UI_TELEMETRY!=='1')return;
+ try{
+  process.stderr.write(UI_EVENT_PREFIX+JSON.stringify({type,at:new Date().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}),...payload})+'\n');
+ }catch{}
+}
 const digits=['零','一','二','三','四','五','六','七','八','九'];
 const honors=['','东','南','西','北','白','发','中'];
 const positions=GAME.sanma?{self:'自己',right:'下家',left:'上家'}:{self:'自己',right:'下家',opposite:'对家',left:'上家'};
@@ -242,6 +252,34 @@ function waitsText(waits){
  }).join('，');
 }
 export const logColors={opening:97,opponent:94,draw:92,decision:96,tenpai:95,recovery:93,settlement:97,win:91,ptGain:91,ptLoss:31};
+// Windows Terminal default "Campbell" palette RGB & nearest xterm-256 fallback
+// so macOS terminals render identical hues/luminance to Windows Terminal.
+export const campbellRgb=Object.freeze({
+ 31:[197,15,31],   // Red (#C50F1F)
+ 91:[231,72,86],   // Bright Red (#E74856)
+ 92:[22,198,12],   // Bright Green (#16C60C)
+ 93:[249,241,165], // Bright Yellow (#F9F1A5)
+ 94:[59,120,255],  // Bright Blue (#3B78FF)
+ 95:[180,0,158],   // Bright Magenta (#B4009E)
+ 96:[97,214,214],  // Bright Cyan (#61D6D6)
+ 97:[242,242,242], // Bright White (#F2F2F2)
+});
+const campbell256=Object.freeze({31:160,91:203,92:40,93:229,94:69,95:127,96:80,97:255});
+export function ansiColorSequence(code,{platform=process.platform,env=process.env,darwinMajor=null}={}){
+ if(!code)return '';
+ const forced=String(env?.MAJSOUL_COLOR_MODE??'').trim().toLowerCase();
+ if(forced==='ansi16')return `\x1b[${code}m`;
+ const rgb=campbellRgb[code];
+ if(forced==='256'&&campbell256[code]!=null)return `\x1b[38;5;${campbell256[code]}m`;
+ if(forced==='truecolor'&&rgb)return `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m`;
+ if(platform==='win32'||!rgb)return `\x1b[${code}m`;
+ const colorTerm=String(env?.COLORTERM??'').toLowerCase();
+ const termProg=String(env?.TERM_PROGRAM??'');
+ const major=Number.isInteger(darwinMajor)?darwinMajor:Number.parseInt(String(osRelease()).split('.')[0],10);
+ const legacyAppleTerminal=platform==='darwin'&&termProg==='Apple_Terminal'&&!colorTerm.includes('truecolor')&&!colorTerm.includes('24bit')&&Number.isFinite(major)&&major<25;
+ if(legacyAppleTerminal&&campbell256[code]!=null)return `\x1b[38;5;${campbell256[code]}m`;
+ return `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m`;
+}
 export function logCategory(text){
  if(/^(?:接管)?手牌：/.test(text))return 'draw';
  if(/^[东南西北][\d?]+局 [\d?]+本场 自风：|^(?:估计)?点数：/.test(text))return 'opening';
@@ -261,8 +299,15 @@ export function logCategory(text){
  return null;
 }
 export class TerminalLog{
- constructor(write=s=>process.stdout.write(s),{color=process.env.NO_COLOR===undefined,now=()=>new Date()}={}){this.now=now;this.resetEventRefs();this.write=write;this.color=color;this.signature=null;this.lastLines=[];this.messages=new Map();}
- resetEventRefs(){this.autoRiichiLog=false;this.kongDecisionLog=false;this.riichiWaitHandled=false;this.waitPlan=null;this.waitProof=null;this.discardRefs=new Map();this.decisionsById=new Map();this.publicCounts=new Map();this.printedLedger=new Map();this.handRef=null;this.scoreRef=null;this.includedDraw=null;this.lastAction=null;this.callWaitNotices=new Map();}
+ constructor(write=s=>process.stdout.write(s),{color=process.env.NO_COLOR===undefined,now=()=>new Date(),account=null}={}) {this.now=now;this.resetEventRefs();this.write=write;this.color=color;this.signature=null;this.lastLines=[];this.messages=new Map();this.account=typeof account==='string'&&account.trim()?account.trim():null;}
+ setAccount(name,{announce=true}={}){
+  const clean=typeof name==='string'&&name.trim()?name.trim():null;
+  if(!clean||clean===this.account)return false;
+  this.account=clean;
+  if(announce)this.line(`已识别账号：${clean}`,true,'account');
+  return true;
+ }
+ resetEventRefs(){this.autoRiichiLog=false;this.kongDecisionLog=false;this.riichiWaitHandled=false;this.waitPlan=null;this.waitProof=null;this.discardRefs=new Map();this.decisionsById=new Map();this.publicCounts=new Map();this.printedLedger=new Map();this.handRef=null;this.scoreRef=null;this.includedDraw=null;this.lastAction=null;this.lastDecisionInput=null;this.callWaitNotices=new Map();}
  cited(time){return time?'['+time+']':'（原事件未打印）';}
  handLine(frame,hand,label='手牌'){
   const r=frame.round,key=JSON.stringify([r.wind,r.hand_number?.value,r.counters?.honba]);
@@ -321,7 +366,7 @@ export class TerminalLog{
   if(!Number.isFinite(at))return reject();
   // Hovering lifts a tile vertically without changing its sorted slot.
   const xs=ts.map(t=>t.center[0]);
-  if(old?.signature!==signature||xs.some((x,i)=>Math.abs(x-old.xs[i])>2)){this.openingHandCandidate={signature,at,xs};return;}
+  if(old?.signature!==signature||xs.some((x,i)=>Math.abs(x-old.xs[i])>Math.max(2,pitch*.04))){this.openingHandCandidate={signature,at,xs};return;}
   if(at-old.at<100)return;
   if(this.openingPointsRound===key)this.handLine(frame,ts);
  }
@@ -345,16 +390,24 @@ export class TerminalLog{
  }
  line(text,force=false,scope=null){
   if(this.autoRiichiLog&&!scope)return;
-  if(!force&&text===this.lastLine)return this.lastTime;this.lastLine=text;const code=logColors[scope==='own-action'?'draw':scope==='public'?'opponent':logCategory(text)];const time=this.now().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}),line=`[${time}] ${text}`;this.write(this.color&&code?`\x1b[${code}m${line}\x1b[0m\n`:line+'\n');this.lastTime=time;return time;}
+  if(!force&&text===this.lastLine)return this.lastTime;this.lastLine=text;const code=logColors[scope==='own-action'?'draw':scope==='public'?'opponent':logCategory(text)];const time=this.now().toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}),line=`[${time}] ${text}`;const prefix=this.color&&code?ansiColorSequence(code):'';this.write(prefix?`${prefix}${line}\x1b[0m\n`:line+'\n');this.lastTime=time;return time;}
  seatActionScope(seat){return Number(seat)===this.selfSeat?'own-action':'public';}
  observeButtons(frame){
   const c=frame.controls??{};
   const labels={CHI:'吃',PENG:'碰',GANG:'杠',ANGANG:'暗杠',BUGANG:'加杠',LIZHI:'立直',RONG:'荣和',TSUMO:'自摸',HU:'和牌',KYUSHU:'九种九牌',KITA:'拔北'};
   const choices=Object.keys(labels).filter(k=>c[k]&&!(k==='HU'&&(c.RONG||c.TSUMO)));
-  if(!c.PASS||!choices.length){this.buttonNotice=null;return;}
-  const text='等待决策：'+[...choices.map(k=>labels[k]),'跳过'].join(' / ');
-  const ownOnly=!!(!c.CHI&&!c.PENG&&!c.RONG&&!c.GANG&&(c.KYUSHU||c.TSUMO||c.LIZHI||c.ANGANG||c.BUGANG||c.KITA));
+  const ownOnly=!!(!c.CHI&&!c.PENG&&!c.RONG&&!c.GANG&&(c.KYUSHU||c.TSUMO||c.HU||c.LIZHI||c.ANGANG||c.BUGANG||c.KITA));
+  if(!choices.length||(!c.PASS&&!ownOnly)){
+   if(this._uiButtonsSig){this._uiButtonsSig='';emitUiEvent('frame_buttons',{actionOffers:[]});}
+   this.buttonNotice=null;return;
+  }
+  const text='等待决策：'+(c.PASS?[...choices.map(k=>labels[k]),'跳过']:choices.map(k=>labels[k])).join(' / ');
   if(this.buttonNotice?.text!==text)this.buttonNotice={text,ownOnly};
+  const sig=choices.join(',')+(c.PASS?'|PASS':'');
+  if(this._uiButtonsSig!==sig){
+   this._uiButtonsSig=sig;
+   emitUiEvent('frame_buttons',{actionOffers:buildActionOffers({controls:c})});
+  }
  }
  printButtonNotice(ownTurn=false){
   const n=this.buttonNotice;if(!n||n.printed)return;
@@ -373,22 +426,24 @@ export class TerminalLog{
   n.key=key;n.state=e.event.state;this.printButtonNotice();
  }
  beforeButtonDecision(request){
+  this.updateDiscardModes(this.scoreFrame,true);
   this.kongDecisionLog=(request?.validact??'').split(',').some(a=>a.trim().split(' ')[0]==='ANGANG');
   if(!this.buttonNotice)return;
   const parts=(request?.state??'').split(' ');
   if(parts[0]==='2'){this.printButtonNotice(true);return;}
   if(parts[0]!=='3'||this.buttonNotice.ownOnly)return;
   const call=['CHI','PENG'].includes(parts[2])&&parts.length===7;
-  if(!call&&!['PLAY','LIZHI'].includes(parts[2]))return;
+  if(!call&&!['PLAY','LIZHI'].includes(parts[2])){this.printButtonNotice(true);return;}
   const tile=call?parts[6]:parts[3],state=call?'3 '+parts[1]+' PLAY '+tile:request.state;
   const pos=Object.entries(this.scoreFrame?.round?.seat_identity?.seats??{}).find(([,v])=>v===Number(parts[1]))?.[0];
   const river=this.scoreFrame?.rivers?.[pos]?.tiles??[],last=river.at(-1);
-  if(last?.tile!==tile)return;
+  if(last?.tile!==tile){this.printButtonNotice(true);return;}
   const slot=riverSlot(last,river.length-1),event={state,riverIndex:slot};
   this.bindButtons({slot,event});
   if(this.buttonNotice.printed)return;
   this.pendingDiscardModes=this.pendingDiscardModes?.filter(p=>!(p.position===pos&&p.index===slot));
   this.discardLine(scoredEvents([event],this.scoreFrame)[0],slot,true);
+  if(!this.buttonNotice.printed)this.printButtonNotice(true);
  }
  observe(frame,history={}, {deferDraw=false}={}){
   reportMatchResult(frame,text=>this.line(text,false,'result'));
@@ -446,18 +501,18 @@ export class TerminalLog{
   const r=frame?.round,key=JSON.stringify([r?.wind,r?.hand_number?.value,r?.counters?.honba,r?.seat_identity?.seats]);
   if(this.modeRound!==key){
    for(const p of this.pendingDiscardModes??[])this.discardLine(p.event,p.index);
-   this.modeRound=key;this.pendingDiscardModes=[];
+   this.modeRound=key;this.pendingDiscardModes=[];this.pendingCallDiscardSeats?.clear();
   }
   this.pendingDiscardModes??=[];
   let blocked=false;
   this.pendingDiscardModes=this.pendingDiscardModes.filter(p=>{
    if(blocked)return true;
-   if(p.position===this.callWaitPending?.position&&this.callWaitPending?.slot===p.index){blocked=true;return true;}
-   const tile=frame.rivers?.[p.position]?.tiles?.find((t,i)=>riverSlot(t,i)===p.index);
+   if(!force&&p.position===this.callWaitPending?.position&&this.callWaitPending?.slot===p.index){blocked=true;return true;}
+   const tile=frame?.rivers?.[p.position]?.tiles?.find((t,i)=>riverSlot(t,i)===p.index);
    if(tile?.tile===p.tile&&tile.discardMode&&!tile.discardEvidence?.inferred){
     this.discardLine({...p.event,discardMode:tile.discardMode,discardModeInferred:false},p.index);return false;
    }
-   if(force||frame.capturedAt-p.at>=1500){this.discardLine(p.event,p.index);return false;}
+   if(force||(Number.isFinite(frame?.capturedAt)&&frame.capturedAt-p.at>=650)){this.discardLine(p.event,p.index);return false;}
    blocked=true;return true;
   });
  }
@@ -467,6 +522,10 @@ export class TerminalLog{
   const f=this.scoreFrame,position=Object.keys(f?.round?.seat_identity?.seats??{}).find(p=>f.round.seat_identity.seats[p]===Number(seat));
   const ts=f?.rivers?.[position]?.tiles??[],index=event.riverIndex??ts.findLastIndex(t=>t.tile===tile);
   if(index<0)return;
+  // 同一座位已出现更晚巡目的弃牌时，立刻按时间顺序刷新之前所有待定弃牌，杜绝跨巡倒序打印。
+  if(this.pendingDiscardModes?.some(p=>p.position===position&&p.index<index)){
+   this.updateDiscardModes(f,true);
+  }
   if(this.buttonNotice&&!this.buttonNotice.printed&&this.buttonNotice.key===seat+':'+index){
    this.pendingDiscardModes=this.pendingDiscardModes?.filter(p=>!(p.position===position&&p.index===index));return false;
   }
@@ -486,6 +545,7 @@ export class TerminalLog{
   if(this.printedDecisions.has(d))return;
   const suppress=!d.input?.call_search?.id&&!discard&&!(d.output.response==='PASS'&&request)&&this.messages.get('decisionAction')===action;
   this.printedDecisions.add(d);this.messages.set('decisionAction',action);
+  if(!suppress)this.updateDiscardModes(this.scoreFrame,true);
   const roundKey=JSON.stringify([history.wind,history.handIndex,history.honba,history.seat]);
   // Start at the engine's zero reference; missing diagnostics must not erase
   // the last comparable decision within this hand.
@@ -500,6 +560,13 @@ export class TerminalLog{
   const suffix=[reasons,text].filter(Boolean).join('；');
   this.rememberAction(d,`决策 ${action}${suffix?'；'+suffix:''}`);
   this.waitPlan=discard?{frame,history,request,action:d.output.response}:null;
+  this.lastDecisionInput=d?.input??null;
+  if(process.env.MAJSOUL_UI_TELEMETRY==='1'){
+   let uiWaits=null;
+   if(discard&&frame){try{const w=discardWaits(frame,history,d.output.response,request);if(Array.isArray(w))uiWaits=w;}catch{}}
+   const thought=buildLiveThoughtPayload({decision:d,frame,request,offDelta,waits:uiWaits,sanma:GAME.sanma});
+   emitUiEvent('decision_rich',{thought});
+  }
  }
  confirmedDiscard(action,plan=this.waitPlan){
   const parts=action?.split(/\s+/)??[];
@@ -539,6 +606,7 @@ export class TerminalLog{
   if(!result?.scores||!result?.seats)return;
   key=JSON.stringify([key,result.scores]);
   if(this.settlementKey===key)return;this.settlementKey=key;
+  this.updateDiscardModes(this.scoreFrame,true);
   this.flushKongs();const parts=Object.entries(positions).map(([p,name])=>{const seat=result.seats[p],score=result.scores[seat],before=context?.scores?.[seat];const delta=Number.isInteger(before)&&!context?.estimated?score-before:null;return `${name} ${score}${delta===null?'':`（${delta>=0?'+':''}${delta}）`}`;});
   this.lastLine=null;this.line(`本局结算：${parts.join(' / ')}`,false,'result');
  }
@@ -595,9 +663,20 @@ export class TerminalLog{
 
  budgetNotice(message){
   if(message.startsWith('已降低搜索预算'))this.pendingLowerBudget=message;
-  else{this.pendingLowerBudget=null;this.line(message);}
+  else{
+   this.pendingLowerBudget=null;
+   if(message.startsWith('已恢复搜索预算')&&!this.lowerBudgetAnnounced)return;
+   if(message.startsWith('已恢复搜索预算'))this.lowerBudgetAnnounced=false;
+   this.line(message);
+  }
  }
- flushBudgetNotice(){if(this.pendingLowerBudget){this.line(this.pendingLowerBudget);this.pendingLowerBudget=null;}}
+ flushBudgetNotice(){
+  if(this.pendingLowerBudget){
+   this.line(this.pendingLowerBudget);
+   this.pendingLowerBudget=null;
+   this.lowerBudgetAnnounced=true;
+  }
+ }
  event(e){
 
   if(e.kind==='visible_public_events'||e.kind==='ledger_public_events'){
@@ -609,13 +688,18 @@ export class TerminalLog{
      continue;
     }
     if(kind==='KITA'&&(this.autoRiichiLog||Number(words[1])===this.selfSeat)){
-     if(e.kind==='visible_public_events')this.line(eventName(request),true,this.seatActionScope(words[1]));
+     if(e.kind==='visible_public_events'){this.updateDiscardModes(this.scoreFrame,true);this.line(eventName(request),true,this.seatActionScope(words[1]));}
      continue;
     }
     if(kind==='DRAW')continue;
     if(['PLAY','LIZHI'].includes(kind)){
+     const actor=Number(words[1]);
+     if(this.pendingCallDiscardSeats?.delete(actor)){
+      request.discardMode='tedashi';
+      request.discardModeInferred=false;
+     }
      if(e.kind==='visible_public_events'&&!this.trackDiscardMode(request)){
-      const pos=Object.keys(this.scoreFrame?.round?.seat_identity?.seats??{}).find(p=>this.scoreFrame.round.seat_identity.seats[p]===Number(words[1]));
+      const pos=Object.keys(this.scoreFrame?.round?.seat_identity?.seats??{}).find(p=>this.scoreFrame.round.seat_identity.seats[p]===actor);
       this.discardLine(request,request.riverIndex??this.scoreFrame?.rivers?.[pos]?.tiles?.findLastIndex(t=>t.tile===words[3])??-1,true);
      }
      continue;
@@ -624,6 +708,17 @@ export class TerminalLog{
     const counts=this.publicCounts.get(identity)??{visible_public_events:0,ledger_public_events:0};
     const previous=Math.max(...Object.values(counts));counts[e.kind]++;this.publicCounts.set(identity,counts);
     if(counts[e.kind]<=previous)continue;
+    // 打印任何非弃牌公开事件（吃/碰/杠/拔北/新宝牌）前，先刷新之前排队的弃牌，防止跨巡乱序。
+    this.updateDiscardModes(this.scoreFrame,true);
+    if(words[0]==='3'){
+     const actor=Number(words[1]);
+     if(['CHI','PENG'].includes(kind)&&words.length===6){
+      this.pendingCallDiscardSeats??=new Set();
+      this.pendingCallDiscardSeats.add(actor);
+     }else if(['GANG','ANGANG','BUGANG','KITA'].includes(kind)){
+      this.pendingCallDiscardSeats?.delete(actor);
+     }
+    }
     if(words[0]==='DORA'||['GANG','ANGANG','BUGANG'].includes(kind)){this.kongDoraLine(request);continue;}
     const name=eventName(request);if(name)this.line(name,true,'public');
 
@@ -634,7 +729,25 @@ export class TerminalLog{
    const seat=this.selfSeat??this.scoreFrame?.round?.seat_identity?.seats?.self;
    if(Number.isInteger(seat)){const event=scoredEvents([{state:`3 ${seat} ${e.action}`}],this.scoreFrame)[0];this.kongDoraLine(event);}
   }
-  else if(e.kind==='post_call_discard_decision'){const text=metricsText(e.metrics,e.telemetry);this.rememberAction({input:{call_search:{id:e.decisionId}},output:{response:e.action}},'决策 '+actionName(e.action)+(text?'；'+text:''),'discard');this.waitPlan={action:e.action,waits:e.waits,frame:this.scoreFrame,history:this.waitHistory};}
+  else if(e.kind==='post_call_discard_decision'){
+   this.updateDiscardModes(this.scoreFrame,true);
+   const off=e.metrics?.off;
+   const offDelta=Number.isFinite(off)&&Number.isFinite(this.previousOff)?off-this.previousOff:null;
+   if(Number.isFinite(off))this.previousOff=off;
+   const text=metricsText({...e.metrics,offDelta},e.telemetry);
+   this.rememberAction({input:{call_search:{id:e.decisionId}},output:{response:e.action}},'决策 '+actionName(e.action)+(text?'；'+text:''),'discard');
+   this.waitPlan={action:e.action,waits:e.waits,frame:this.scoreFrame,history:this.waitHistory};
+   if(process.env.MAJSOUL_UI_TELEMETRY==='1'){
+    const synthetic={
+     input:this.lastDecisionInput??{},
+     output:{response:e.action,decision_options:e.decision_options},
+     metrics:e.metrics,
+     telemetry:e.telemetry,
+     visibleHand:this.scoreFrame?.hand?.tiles?.map(t=>t.tile)??[],
+    };
+    emitUiEvent('decision_rich',{thought:buildLiveThoughtPayload({decision:synthetic,frame:this.scoreFrame,offDelta,waits:e.waits,sanma:GAME.sanma})});
+   }
+  }
   else if(['input','staged_input'].includes(e.kind))this.line(`操作已发送；识别 ${ms(e.recognitionMs)} / 决策 ${ms(e.decisionMs)}${searchSummary(e.telemetry,e.action)} / 操作 ${ms(e.operationMs)} / 总计 ${ms(e.totalMs)}`,false,this.kongDecisionLog?'kong':null);
   else if(['confirmation','discard_confirmed_by_next_hand'].includes(e.kind)){
    if(this.waitPlan||e.action?.startsWith('LIZHI '))this.confirmedDiscard(e.action);
@@ -643,13 +756,16 @@ export class TerminalLog{
   else if(e.kind==='auto_win_confirmed')this.line('自动和牌：已确认开启',false,'auto-toggle');
   else if(e.kind==='auto_win_waiting_settlement')return;
   else if(e.kind==='auto_win_hand_corrected'){this.handRef=this.line(`强制重识手牌已纠偏：${tiles(e.previous)} → ${tiles(e.current)}，恢复正常决策`,true);}
-  else if(e.kind==='auto_win_idle_until_next_round')this.line('自动和牌已开启且全量重识确认手牌已和牌，但对局未进入结算；本局已进入静默挂机，等待结算或下一局自动恢复',true);
+  else if(e.kind==='auto_win_idle_until_next_round')return;
   else if(e.kind==='auto_kita_enable_sent')this.line('自动拔北：开启操作已发送',false,'auto-toggle');
   else if(e.kind==='auto_kita_confirmed')this.line('自动拔北：已确认开启',false,'auto-toggle');
   else if(e.kind==='auto_kita_fallback_click')this.line('自动拔北超时未生效，已回退手动点击拔北按钮',true);
-  else if(e.kind==='dama_north_tsumo_click')this.line('默听摸北检测到自摸按钮，已直接点击自摸和牌（跳过决策程序）',true);
-  else if(e.kind==='dama_north_kita_click')this.line('默听摸北不会自动拔北，已直接点击拔北按钮（跳过决策程序）',true);
+  else if(e.kind==='dama_north_tsumo_click'){this.printButtonNotice(true);this.line('默听摸北检测到自摸按钮，已直接点击自摸和牌（跳过决策程序）',true);}
+  else if(e.kind==='dama_north_kita_click'){this.printButtonNotice(true);this.line('默听摸北不会自动拔北，已直接点击拔北按钮（跳过决策程序）',true);}
   else if(e.kind==='discard_prompt_dismissed')this.line('操作提示仍在：已点击过，等待提示关闭');
+  else if(e.kind==='unconfirmed_prompt_timeout_pass')this.line(`按钮持续 ${(e.waitedMs/1000).toFixed(1)} 秒仍未确认触发牌，已自动跳过（过）兜底`,true,'recovery');
+  else if(e.kind==='blocked_call_timeout_pass')this.line(`鸣牌窗口持续阻塞 ${(e.waitedMs/1000).toFixed(1)} 秒，已自动点击过（PASS）兜底`,true,'recovery');
+  else if(e.kind==='blocked_discard_timeout_tsumogiri')this.line(`弃牌窗口持续阻塞 ${(e.waitedMs/1000).toFixed(1)} 秒，已自动摸切${e.tile?' '+tileName(e.tile):''}兜底`,true,'recovery');
   else if(['input_rejected_before_down','input_outcome_unconfirmed'].includes(e.kind))this.line((e.kind==='input_rejected_before_down'?'动作未发送：':'动作执行结果未确认：')+this.cited(this.actionTime(e,'discard'))+' '+actionName(e.action)+'；'+e.reason,true);
   else if(e.kind==='verified_unchanged_discard_retry')this.line(`新画面仍显示原手牌，已重试出牌：${e.decisionId?this.cited(this.actionTime(e,'discard'))+' ':''}${actionName(e.action)}`);
   else if(e.kind==='verified_unchanged_riichi_retry')this.line('动作未执行，已重试：'+actionName(e.action));

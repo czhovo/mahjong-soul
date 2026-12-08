@@ -1,5 +1,6 @@
 import {roundIdentity} from './round-boundary.mjs';
 import {GAME} from './game-rules.mjs';
+import {offsetButtonCenter} from './discard-target.mjs';
 import {confirmedNorthStock} from './kita-evidence.mjs';
 import {hasSeparatedDraw} from './draw-separation.mjs';
 import {declaredSeats} from './confirmed-riichi.mjs';
@@ -139,12 +140,14 @@ export function sameKitaOffer(a,f){
 }
  export function tsumoButtonCenter(frame){
   const center=frame?.controls?.TSUMO?.center??frame?.controls?.HU?.center;
-  return Array.isArray(center)?[center[0],center[1]+18]:null;
+  return Array.isArray(center)?offsetButtonCenter(center,frame):null;
  }
  export function isDamaTenpaiNorthDraw(frame,{riichi=false,history=null,draw=null,kokushiRouteActive=false}={}){
   if(!GAME.sanma||!frame||kokushiRouteActive)return null;
   if(!frame.hand?.complete||frame.hand.rejected?.length||!frame.own_melds?.complete)return null;
   const ownMelds=frame.own_melds.groups??[];
+  // 默听不自动拔北仅适用于门清听牌（允许暗杠），已副露听牌仍按正常自动拔北处理。
+  if(ownMelds.some(m=>m.kind&&m.kind!=='ANGANG'))return null;
   const hand=tiles(frame);
   if(hand.length!==14-3*ownMelds.length)return null;
   const drawn=draw??hand.at(-1);
@@ -190,7 +193,7 @@ export function sameKitaOffer(a,f){
    return {kind:'wait_tsumo_check'};
   }
   p.manualKitaAt=now;
-  return {kind:'kita',center:[kitaCenter[0],kitaCenter[1]+18]};
+  return {kind:'kita',center:offsetButtonCenter(kitaCenter,frame)};
  }
  export function stalledKitaButton(p,f,now=performance.now()){
  const a=p.before,center=f?.controls?.KITA?.center;
@@ -214,5 +217,5 @@ export function sameKitaOffer(a,f){
  const elapsedWall=now-(p.kitaOffer.wallTime??now);
  if((p.kitaOffer.frames??1)<2||Math.max(elapsedMono,elapsedWall)<800||now-start<800)return null;
  delete p.kitaOffer;p.manualKitaAt=now;
- return [center[0],center[1]+18];
+ return offsetButtonCenter(center,f);
 }

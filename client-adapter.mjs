@@ -11,7 +11,8 @@ import {DiscardEvidence} from './discard-evidence.mjs';
 import {CallWaitEvidence} from './call-wait-evidence.mjs';
 import {SearchBudget} from './search-budget.mjs';
 import {spawn,execFile} from 'node:child_process';
-import {readFile,writeFile,mkdir,copyFile,link} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,copyFile,link,readdir,stat,unlink} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {dirname,join,extname} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -25,36 +26,45 @@ import {publicEvents} from './public-events.mjs';
 import {AhkDriver} from './ahk-driver.mjs';
 import {visibleActions} from './visible-actions.mjs';
 import {verifyWinSettlement} from './win-settlement.mjs';
-import {discardTarget,fixedHandClickCenter} from './discard-target.mjs';
+import {discardTarget,fixedHandClickCenter,offsetButtonCenter} from './discard-target.mjs';
 import {completeFrameScores} from './complete-scores.mjs';
+import {resolveDefaultPython,resolveDefaultPythonPackages} from './platform-paths.mjs';
 import {VERSIONS} from './version-info.mjs';
-import {DEFAULT_PYTHON} from './runtime-paths.mjs';
 
 const ROOT=dirname(fileURLToPath(import.meta.url));
+const OBSERVATION_RETENTION_MS=24*60*60*1000;
+const OBSERVATION_PRUNE_INTERVAL_MS=10*60*1000;
+function formatLocalStamp(ts=Date.now()){
+  const d=new Date(Number.isFinite(ts)?ts:Date.now());
+  const p=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+}
 // Recognition workers/adapters can be replaced between the table and results.
 // Keep the glyphs only in this resident process, scoped to the game window.
 const nicknameByWindow=new Map();
 const same=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());
 const freshObservationRequired=message=>Object.assign(Error(message),{code:'FRESH_OBSERVATION_REQUIRED',inputNotSent:true});
 export class ClientAdapter {
-  constructor(sky,window,{python=DEFAULT_PYTHON,recognitionTimeoutMs=null,initializationTimeoutMs=15000}={}) {
+  constructor(sky,window,{python=resolveDefaultPython(),pythonPackages=resolveDefaultPythonPackages(),recognitionTimeoutMs=null,initializationTimeoutMs=15000}={}) {
     this.sky=sky;this.window=window;this.pending=new Map();
+    this.observationLogPath=null;this.observationLogSeq=0;this.lastObservationPruneAt=0;
     this.searchBudget=new SearchBudget();
     if(GAME.sanma)this.kitaEvidence=new KitaEvidence();
-    this.python=python;
+    this.python=python;this.pythonPackages=pythonPackages;
     this.recognitionTimeoutMs=recognitionTimeoutMs;this.initializationTimeoutMs=initializationTimeoutMs;
     this.startRecognitionWorker();
   }
   startRecognitionWorker(){
     this.winFramePending=false;
     this.restoreNicknameOnRequest=true;
-    const {python}=this;
+    const {python,pythonPackages}=this;
     this.workerError=null;
     this.ready=new Promise((resolve,reject)=>{this.readyResolve=resolve;this.readyReject=reject;});
     this.ready.catch(()=>{});
     this.readyTimer=this.initializationTimeoutMs===null?null:setTimeout(()=>this.fail(Error('Recognition worker initialization timeout')),this.initializationTimeoutMs??15000);
+    const bootstrap='import sys,runpy; (sys.argv[1] and sys.path.insert(0,sys.argv[1])); runpy.run_path(sys.argv[2],run_name="__main__")';
     const workerPath=fileURLToPath(new URL('./recognition-worker.py',import.meta.url));
-    const worker=this.worker=spawn(python,['-u',workerPath],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,MAJSOUL_CONTROLLER_ROOT:ROOT}});
+    const worker=this.worker=spawn(python,['-u','-c',bootstrap,pythonPackages,workerPath],{windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...process.env,MAJSOUL_CONTROLLER_ROOT:ROOT}});
     worker.stdout.setEncoding('utf8');
     worker.stderr.setEncoding('utf8');
     let buffer='';this.stderr='';
@@ -71,7 +81,16 @@ export class ClientAdapter {
   receiveRecognitionResult(result){
     if(result.nicknameUpdate){
       if(this.window?.id&&this.window.title!=='startup-fixture')nicknameByWindow.set(this.window.id,result.nicknameUpdate);
+      const nextName=typeof result.nicknameUpdate.text==='string'&&result.nicknameUpdate.text.trim()?result.nicknameUpdate.text.trim():null;
+      if(nextName&&nextName!==this.accountName){
+        this.accountName=nextName;
+        this.onAccountChanged?.(nextName,{source:result.nicknameUpdate.textSource??null,score:result.nicknameUpdate.textScore??null,windowId:this.window?.id??null});
+      }
       delete result.nicknameUpdate;
+    }
+    if(typeof result.account==='string'&&result.account.trim()&&result.account.trim()!==this.accountName){
+      this.accountName=result.account.trim();
+      this.onAccountChanged?.(this.accountName,{source:'restored',score:null,windowId:this.window?.id??null});
     }
     // Saved files are completed side effects, independent of whether this
     // observation is still eligible to drive a click or a decision.
@@ -156,11 +175,13 @@ export class ClientAdapter {
   }
   async close(){if(this.abortSignal&&this.onAbortSignal){this.abortSignal.removeEventListener('abort',this.onAbortSignal);this.onAbortSignal=null;}this.recognitionClosed=true;this.fail(Error('Recognition adapter closed'));await this.stopRecognitionWorker();try{await this.outputDriver?.close();}finally{await flushEvidence();}}
   async prepareOutput(){
-    if(!this.outputDriver)this.outputDriver=new AhkDriver(GAME.runtimeRoot??ROOT);
+    const targetWindowId=Number.isSafeInteger(this.window?.id)&&this.window.id>0&&this.window?.title!=='startup-fixture'?this.window.id:null;
+    if(!this.outputDriver)this.outputDriver=new AhkDriver(GAME.runtimeRoot??ROOT,{targetWindowId});
     await this.outputDriver.start();
   }
   async selfTestOutput(window=this.window){
-    if(!this.outputDriver)this.outputDriver=new AhkDriver(GAME.runtimeRoot??ROOT);
+    const targetWindowId=Number.isSafeInteger(window?.id)&&window.id>0&&window?.title!=='startup-fixture'?window.id:null;
+    if(!this.outputDriver)this.outputDriver=new AhkDriver(GAME.runtimeRoot??ROOT,{targetWindowId});
     return this.outputDriver.selfTestFocus(window);
   }
   initializePoints(scores,riichiSticks=0,seats=Object.fromEntries(GAME.positions.map((p,i)=>[p,i]))){
@@ -170,11 +191,47 @@ export class ClientAdapter {
     if(this.latest?.round?.counters)this.latest.round.counters.round_start_riichi_sticks=riichiSticks;
     this.pointSeats={...seats};
   }
+  beginMatchObservationLog(capturedAt=Date.now()){
+    const dir=join(GAME.runtimeRoot??ROOT,'observations');
+    const stamp=formatLocalStamp(capturedAt);
+    const seq=++this.observationLogSeq;
+    const candidate=join(dir,`match-${stamp}${seq>1&&this.observationLogPath?.endsWith(`match-${stamp}.jsonl`)?`-${seq}`:''}.jsonl`);
+    this.observationLogPath=candidate;
+    this.pruneExpiredObservations(dir,candidate,true);
+    return candidate;
+  }
+  resolveObservationLogPath(capturedAt=Date.now()){
+    if(!this.observationLogPath)return this.beginMatchObservationLog(capturedAt);
+    if(Date.now()-this.lastObservationPruneAt>=OBSERVATION_PRUNE_INTERVAL_MS){
+      this.pruneExpiredObservations(dirname(this.observationLogPath),this.observationLogPath,false);
+    }
+    return this.observationLogPath;
+  }
+  pruneExpiredObservations(dir,activePath=null,force=false){
+    const now=Date.now();
+    if(!force&&now-this.lastObservationPruneAt<OBSERVATION_PRUNE_INTERVAL_MS)return;
+    this.lastObservationPruneAt=now;
+    const cutoff=now-OBSERVATION_RETENTION_MS;
+    Promise.resolve().then(async()=>{
+      let names;
+      try{names=await readdir(dir);}catch{return;}
+      for(const name of names){
+        if(!name.endsWith('.jsonl'))continue;
+        const full=join(dir,name);
+        if(activePath&&full===activePath)continue;
+        try{
+          const info=await stat(full);
+          if(info.isFile()&&info.mtimeMs<cutoff)await unlink(full);
+        }catch{}
+      }
+    }).catch(()=>{});
+  }
   resetMatchState(){
     // Workers and the AHK driver survive the match. Hand-specific evidence
     // and points must not survive into a later match with the same East-1 key.
     this.points=null;this.pointSeats=null;this.roundStartRiichiSticks=undefined;
     this.call=null;this.publicFrameId=null;this.resetRoundCache=true;
+    this.observationLogPath=null;
     delete this.autoWinOutput;delete this.autoKitaOutput;
     this.discardEvidence=new DiscardEvidence();
     this.callWaitEvidence=new CallWaitEvidence({enabled:this.naku===true,onDetected:event=>this.onCallWaitDetected?.(event)});
@@ -251,7 +308,8 @@ export class ClientAdapter {
     const captured=performance.now();
     this.window=state.window;
     const capturedAt=capture?.capturedAt??Date.now();const screenshot=state.screenshots[0];
-    if(!screenshot||screenshot.height<600||Math.abs((screenshot.width-2)/(screenshot.height-32)-1366/768)>.004)throw Error('Uncalibrated screenshot dimensions');
+    const shotRatio=screenshot&&screenshot.height>32?(screenshot.width-2)/(screenshot.height-32):0;
+    if(!screenshot||screenshot.height<560||shotRatio<1.45||shotRatio>1.85)throw Error('Uncalibrated screenshot dimensions');
     const id=randomUUID();
     // Delta archives reference same-directory immutable base frames. Retain
     // their original path; copying a single member would break its chain.
@@ -301,7 +359,7 @@ export class ClientAdapter {
     timing.captureWaitMs=captured-started;
     timing.recognitionCompletedAt=recognitionCompletedAt;
     timing.observationReadyAt=Date.now();
-    if(!transient)appendEvidence(join(GAME.runtimeRoot??ROOT,'observations','index.jsonl'),JSON.stringify({id,imagePath:path,capturedAt,layout,result,timing,discardMotion:observation.discardMotion})+'\n');
+    if(!transient)appendEvidence(this.resolveObservationLogPath(capturedAt),JSON.stringify({id,imagePath:path,capturedAt,layout,result,timing,discardMotion:observation.discardMotion})+'\n');
     return observation;
   }
   async probeControls(afterSequence=this.captureSequence??0,{signal}={}){
@@ -358,6 +416,7 @@ export class ClientAdapter {
     return observation;
   }
   async discard(decision,observation=this.latest){
+    if(observation?.controls?.TSUMO||observation?.controls?.RONG||observation?.controls?.HU)throw Object.assign(Error('Win control button visible; refusing to discard'),{inputNotSent:true});
     if(!this.kokushiRoute?.active&&automaticNorthDraw(observation,this.autoKitaOutput))throw freshObservationRequired('自动拔北中，等待补摸');
     if(blocksTsumoDiscard(observation,{kokushiRouteActive:this.kokushiRoute?.active===true}))throw Object.assign(Error('Winning hand observed; wait for auto-win settlement instead of discarding'),{inputNotSent:true});
     if(observation!==this.latest||!observation?.hand.complete)throw freshObservationRequired('Current complete hand required');
@@ -373,13 +432,14 @@ export class ClientAdapter {
     return this.sendClick(observation,fixedHandClickCenter(position.center,observation),decision.retryInput?"retry":"tile");
   }
   async pass(decision,observation=this.latest,{retryVisibleButton=false}={}){
+    if(observation?.controls?.TSUMO||observation?.controls?.RONG||observation?.controls?.HU)throw Object.assign(Error('Win control button visible; refusing to pass'),{inputNotSent:true});
     if(!observation||observation!==this.latest||(!retryVisibleButton&&!observation.hand?.complete))throw freshObservationRequired('Current complete reaction hand required');
     if(decision.observationId!==observation.id)throw freshObservationRequired('Decision is not bound to this input observation');
     if(decision.output.response.trim()!=='PASS')throw Error('Expected PASS decision');
     if(observation.hand?.complete&&!same(decision.visibleHand,observation.hand.tiles.map(t=>t.tile)))throw freshObservationRequired('Decision hand differs from current frame');
     const control=observation.controls?.PASS;
     if(!control)throw freshObservationRequired('No verified skip button in input frame');
-    return this.sendClick(observation,[control.center[0],control.center[1]+18]);
+    return this.sendClick(observation,offsetButtonCenter(control.center,observation));
   }
   callObservation(frame,publicState){
     if(frame!==this.latest||!frame?.hand.complete)throw freshObservationRequired('Current complete hand required');
@@ -400,10 +460,12 @@ export class ClientAdapter {
     if(decision.observationId!==frame?.id)throw freshObservationRequired('Decision is not bound to this input observation');
     let sequence,target;
     const singleNorth=kind==='KITA'&&(decision.singleNorth||this.kokushiRoute?.active);
-    const useSingleNorthButton=singleNorth&&!decision.autoKitaFallback&&singleNorthReady(frame);
-    const useAutoKita=kind==='KITA'&&GAME.sanma&&!useSingleNorthButton;
+    if(singleNorth&&!singleNorthReady(frame)){
+      throw freshObservationRequired('国士无双路线单次拔北按钮未就绪，禁止开启自动拔北');
+    }
+    const useSingleNorthButton=singleNorth&&singleNorthReady(frame);
+    const useAutoKita=kind==='KITA'&&GAME.sanma&&!singleNorth&&!useSingleNorthButton;
     if(useSingleNorthButton)decision.singleNorth=true;
-    else if(singleNorth&&useAutoKita){decision.autoKitaFallback=true;decision.singleNorth=false;}
     try{
       const observation=this.callObservation(frame,publicState);
       if(GAME.sanma)observation.kitaCount=frame.kita?.self?.count;
@@ -424,7 +486,7 @@ export class ClientAdapter {
       // public effect is confirmed, even when the switch is already green.
       this.call={sequence,decision,uncertain:false};
       try{
-        const toggle=await applyKitaDecision(frame,this,{allowKokushiFallback:!!decision.autoKitaFallback});
+        const toggle=await applyKitaDecision(frame,this,{allowKokushiFallback:false});
         sequence.inputSent(); // switch sent, already enabled, or an earlier toggle is pending
         return toggle;
       }
@@ -437,7 +499,7 @@ export class ClientAdapter {
     }
     this.call={sequence,decision,uncertain:true};
     try{
-      return await this.sendCallInput(frame,[target.center[0],target.center[1]+18]);
+      return await this.sendCallInput(frame,offsetButtonCenter(target.center,frame));
     }catch(error){
       if(error.inputNotSent&&!error.outputOutcomeUnknown&&this.call?.decision===decision)this.call=null;
       throw error;
@@ -479,6 +541,18 @@ export class ClientAdapter {
     frame.savedRebuildScreenshot=result.saved;
     return result.saved;
   }
+  async saveMissedRecognitionScreenshot(frame,{tag='missed'}={}){
+    if(!frame||(!frame.imagePath&&!frame.state?.captureEvidence?.frameMemory))return null;
+    if(frame.savedMissedRecognitionScreenshot)return frame.savedMissedRecognitionScreenshot;
+    return this.withRecognition(async()=>{
+      if(frame.savedMissedRecognitionScreenshot)return frame.savedMissedRecognitionScreenshot;
+      await this.ready;
+      const id=randomUUID();
+      const result=await this.recognitionRequest({id,phase:'save_missed_recognition',image:frame.imagePath,frameMemory:frame.state?.captureEvidence?.frameMemory,observationId:frame.id,capturedAt:frame.capturedAt,tag});
+      frame.savedMissedRecognitionScreenshot=result.saved;
+      return result.saved;
+    });
+  }
   async continueCall(frame=this.latest,publicState){
     if(!this.call||this.call.uncertain)throw Error('No confirmed pending call input');
     const {sequence,decision}=this.call;
@@ -494,7 +568,7 @@ export class ClientAdapter {
       const target=sequence.target(observation);
       // Button retries use the same hit point as their original send. Riichi
       // tile discard uses fixed overlap-core Y; combination selections keep exact centers.
-      const point=sequence.phase==='button'?[target.center[0],target.center[1]+18]
+      const point=sequence.phase==='button'?offsetButtonCenter(target.center,frame)
         :sequence.phase==='selection'&&sequence.kind==='LIZHI'?fixedHandClickCenter(target.center,frame)
         :target.center;
       return this.sendCallInput(frame,point,publicState.retryInput);
@@ -508,7 +582,7 @@ export class ClientAdapter {
     if(['await_meld','await_choice_effect'].includes(sequence.phase)&&observation.melds.length===sequence.before.melds.length+1)
       sequence.verifyMeld(observation);
     const target=sequence.target(observation);
-    const callPoint=sequence.phase==='call'?[target.center[0],target.center[1]+18]
+    const callPoint=sequence.phase==='call'?offsetButtonCenter(target.center,frame)
       :sequence.phase==='discard'?fixedHandClickCenter(target.center,frame)
       :target.center;
     return this.sendCallInput(frame,callPoint,publicState.retryInput);
@@ -661,7 +735,7 @@ export class ClientAdapter {
         error.message='AHK output interrupted; queue retired; reacquire current frame; cause: '+cause;
         error.outputOutcomeUnknown=true;
       }
-      if(/\trejected\t(?:cursor_snapshot_failed|foreground_lost_before_click|click_target_not_foreground|focus_or_pointer_changed_before_down|activation_failed|expired_after_activation|expired_or_excessive_deadline|expired_before_message|window_size_changed|coordinate_out_of_bounds|target_window_not_unique|target_window_closed|target_window_minimized|background_activate_failed:\d+|background_message_failed:\d+|background_control_click_failed:[^\r\n]+|virtual_pointer_failed:[^\r\n]+|virtual_pointer_helper_missing|invalid_field_count|invalid_sequence_fields|invalid_or_duplicate_id|unsupported_action|unhandled_worker_error:[^\r\n]+)$/.test(error.message)){
+      if(/\trejected\t(?:cursor_snapshot_failed|foreground_lost_before_click|click_target_not_foreground|focus_or_pointer_changed_before_down|activation_failed|expired_after_activation|expired_or_excessive_deadline|expired_before_message|window_size_changed|coordinate_out_of_bounds|target_window_not_unique|target_window_closed|target_window_minimized|background_activate_failed:[^\r\n]+|background_message_failed:[^\r\n]+|background_control_click_failed:[^\r\n]+|virtual_pointer_failed:[^\r\n]+|virtual_pointer_helper_missing|invalid_field_count|invalid_sequence_fields|invalid_or_duplicate_id|unsupported_action|unhandled_worker_error:[^\r\n]+)$/.test(error.message)){
         error.inputNotSent=true;
         if(this.call)this.call.uncertain=false;
       }
@@ -694,7 +768,13 @@ export class ClientAdapter {
     session.context={...session.context,scores:points.scores,riichi_sticks:points.riichi_sticks,point_source:points.source};
     session.discardObservation=observation;
     session.opponentHandConstraints=observation.opponent_hand_constraints;
+    const started=performance.now();
     const decision=await session.decide(event,observation.hand.tiles.map(t=>t.tile));
+    const minDecisionMs=Number.isFinite(this.minDecisionMs)?Math.max(0,this.minDecisionMs):(this.captureSource?1000:0);
+    if(minDecisionMs>0){
+      const remainingMs=minDecisionMs-(performance.now()-started);
+      if(remainingMs>0)await delay(remainingMs,undefined,this.abortSignal?{signal:this.abortSignal}:undefined);
+    }
     decision.observationId=observation.id;
     return {decision,receipt:await this.discard(decision,observation)};
   }
@@ -714,7 +794,13 @@ export class ClientAdapter {
     session.context=context;
     session.discardObservation=observation;
     session.opponentHandConstraints=observation.opponent_hand_constraints;
+    const started=performance.now();
     const decision=await session.decide(visibleActions(observation,event,publicState.melds),observation.hand.tiles.map(t=>t.tile));
+    const minDecisionMs=Number.isFinite(this.minDecisionMs)?Math.max(0,this.minDecisionMs):(this.captureSource?1000:0);
+    if(minDecisionMs>0){
+      const remainingMs=minDecisionMs-(performance.now()-started);
+      if(remainingMs>0)await delay(remainingMs,undefined,this.abortSignal?{signal:this.abortSignal}:undefined);
+    }
     decision.observationId=observation.id;
     return {decision,receipt:await this.execute(decision,observation,publicState)};
   }

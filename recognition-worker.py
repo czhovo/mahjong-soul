@@ -25,34 +25,32 @@ configure_region_workers(2)
 from auto_win_vision import read_auto_win,read_auto_kita
 from time_reserve_vision import read_time_reserve
 from fixed_controls import palettes,recognize_controls
-palettes(False)
-palettes(True)
-from round_vision import read_round as read_round_base,read_seats
+try:
+    palettes(False)
+    palettes(True)
+except FileNotFoundError:
+    pass
+from round_vision import read_round as read_round_base,read_seats,RoundSeatCache
 from sanma_vision import adapt_round,adapt_result,exclude_kita,read_physical_seats,profile as sanma_profile,read_kita_region
 sanma=False
 last_sanma_round=None
-seat_key=seat_map=None
+seat_cache=RoundSeatCache()
+def reset_seat_state():
+    global last_sanma_round
+    seat_cache.reset()
+    last_sanma_round=None
 def read_round(image):
-    global last_sanma_round,seat_key,seat_map
+    global last_sanma_round
     state=read_round_base(image,include_seats=False)
     key=(sanma,state['wind'],state['hand_number']['value'],state['counters']['honba'])
     players=3 if sanma else 4
     valid_key=key[1] in range(4) and key[2] in range(1,players+1) and isinstance(key[3],int) and key[3]>=0
-    same=seat_key is not None and any(v is not None for v in key[1:]) and all(v is None or v==old for v,old in zip(key,seat_key))
-    if same:
-        identity=seat_map
-    elif not own_tile_visible(image,check_codes=valid_key):
-        identity={'verified':False,'reason':'no-visible-hand'}
-    else:
-        identity=(read_physical_seats if sanma else read_seats)(image)
-        if identity.get('verified') and seat_key is not None:
-            _,old_wind,old_hand,_=seat_key
-            advanced=key[1:3]==(old_wind+(old_hand==players),old_hand%players+1)
-            if advanced and identity['seats']['self']!=(seat_map['seats']['self']-1)%players:
-                # The round label can advance before the red dealer marker.
-                identity={'verified':False,'reason':'dealer-not-rotated','previousRound':list(seat_key[1:]),'observedSeats':identity['seats']}
-        if identity.get('verified') and valid_key:
-            seat_key,seat_map=key,identity
+    identity=seat_cache.resolve(
+        key,
+        valid_key,
+        lambda:own_tile_visible(image,check_codes=valid_key),
+        lambda:(read_physical_seats if sanma else read_seats)(image),
+    )
     state['seat_identity']=identity
     if sanma:
         state=adapt_round(None,state)
@@ -65,9 +63,11 @@ from frame_layout import calibrate,restore_coordinates
 from native_layout import crop_native
 from coded_tiles import decode,color_check
 from incremental_rivers import IncrementalRivers
+from empty_table_ref import reset_dynamic_empty_ref
 from native_face_retry import refine_native_regions,retry_own_meld_faces
 river_tracker=IncrementalRivers()
 public_tail=PublicTileTail()
+last_meld_counts={}
 from selection_vision import riichi_choices,post_call_choices
 from result_page_archive import ResultPageArchive
 from win_yaku import warmup_recognizer
@@ -110,11 +110,12 @@ for line in sys.stdin:
         request=json.loads(line)
         requested_sanma=request.get('game')=='sanma'
         if requested_sanma!=sanma:
-            seat_key=seat_map=last_sanma_round=None
-            public_tail.reset();river_tracker.reset()
+            reset_seat_state()
+            public_tail.reset();river_tracker.reset();reset_dynamic_empty_ref();last_meld_counts.clear()
         sanma=requested_sanma
         result_archive=result_archives[sanma]
         if request.get('restoreNickname'):result_archive.nickname.restore(request['restoreNickname'])
+        restored_account=result_archive.nickname.text
         started=perf_counter()
         descriptor=request.get('frameMemory')
         key=(descriptor['name'],descriptor['sequence']) if descriptor else None
@@ -137,16 +138,21 @@ for line in sys.stdin:
             continue
         if request.get('phase')=='save_rebuild':
             from rebuild_screenshot import save_rebuild
-            saved=save_rebuild(image,request['observationId'],request.get('capturedAt'),request.get('evidence',{}),directory=result_archive.root/'saved-rebuild-screenshots')
-            print(json.dumps({'id':request['id'],'saved':saved},ensure_ascii=False),flush=True)
+            saved=save_rebuild(image,request['observationId'],request.get('capturedAt'),request.get('evidence',{}),directory=result_archive.root/'saved-rebuild-screenshots',account=result_archive.nickname.text)
+            print(json.dumps({'id':request['id'],'saved':saved,'account':result_archive.nickname.text},ensure_ascii=False),flush=True)
+            continue
+        if request.get('phase')=='save_missed_recognition':
+            from rebuild_screenshot import save_missed_recognition
+            saved=save_missed_recognition(image,request['observationId'],request.get('capturedAt'),request.get('tag','missed'),directory=result_archive.root/'saved-missed-recognition-screenshots',account=result_archive.nickname.text)
+            print(json.dumps({'id':request['id'],'saved':saved,'account':result_archive.nickname.text},ensure_ascii=False),flush=True)
             continue
         modal_confirm=read_modal_confirm(native_image)
         if modal_confirm:
             print(json.dumps({'id':request['id'],'modal_confirm':modal_confirm},ensure_ascii=False),flush=True)
             continue
         if request.get('beginMatchArchive') or request.get('resetRoundCache'):
-            seat_key=seat_map=last_sanma_round=None
-            river_tracker.reset();public_tail.reset()
+            reset_seat_state()
+            river_tracker.reset();public_tail.reset();reset_dynamic_empty_ref();last_meld_counts.clear()
         if request.get('beginMatchArchive'):
             result_archive.begin_match()
         if request.get('restoreMatchArchive'):result_archive.restore_match(request['restoreMatchArchive'],request.get('capturedAt'))
@@ -177,7 +183,8 @@ for line in sys.stdin:
         if request.get('phase')=='post_match':
             # This worker survives rematching; the next game's East is drawn
             # independently. Invalidate at match end, before any opening probe.
-            seat_key=seat_map=last_sanma_round=None
+            reset_seat_state()
+            river_tracker.reset();reset_dynamic_empty_ref()
         if request.get('phase')=='post_match' or request.get('checkPostMatchLobby'):
             lobby_image,lobby_scale=calibrate(native_image)
             # The lobby can already be drawn behind the rematch dialog.
@@ -185,9 +192,12 @@ for line in sys.stdin:
             end_phase=recognize_phase(lobby_image,result_page,players=result_archive.players,confirm=end_confirm,post_match=True,after_rematch=request.get('afterRematch',False))
             start={} if end_phase['controls'] else recognize_start(lobby_image,lobby_only=True)
             if start.get('page')=='lobby':
+                reset_seat_state()
+                river_tracker.reset();reset_dynamic_empty_ref()
                 result={'id':request['id'],'start_page':start,'terminal_phase':{'name':'lobby','controls':{}},'result_page':result_page}
                 if result_archive.nickname.observe(native_image,'lobby',request['id']):
                     result['nicknameUpdate']=result_archive.nickname.pack()
+                if result_archive.nickname.text:result['account']=result_archive.nickname.text
                 restore_coordinates(result,lobby_scale)
                 print(json.dumps(result,ensure_ascii=False),flush=True)
                 continue
@@ -217,7 +227,7 @@ for line in sys.stdin:
                 # or indicator is table evidence, never a substitute seat/wind.
                 for box in ((150,635,1150,800),(12,60,222,123)):
                     roi=crop_native(image,box)
-                    if any(color_check(roi,t['corners'],t['tile'])['verified'] for t in decode(roi)):
+                    if any(color_check(roi,t['corners'],t['tile'])['verified'] for t in decode(roi,min_edge=12*min(scale))):
                         visible_tiles=True
                         break
             if eligible and (complete_identity or visible_tiles):
@@ -225,8 +235,12 @@ for line in sys.stdin:
                 entry_settlement=result['settlement']
             else:
                 result.update(time_reserve=read_time_reserve(image),start_page=recognize_start(image,sanma=sanma))
-                if result['start_page']['page']=='lobby' and result_archive.nickname.observe(native_image,'lobby',request['id']):
-                    result['nicknameUpdate']=result_archive.nickname.pack()
+                if result['start_page']['page']=='lobby':
+                    reset_seat_state()
+                    river_tracker.reset();reset_dynamic_empty_ref()
+                    if result_archive.nickname.observe(native_image,'lobby',request['id']):
+                        result['nicknameUpdate']=result_archive.nickname.pack()
+                if result_archive.nickname.text:result['account']=result_archive.nickname.text
                 restore_coordinates(result,scale)
                 print(json.dumps(result,ensure_ascii=False),flush=True)
                 continue
@@ -294,7 +308,8 @@ for line in sys.stdin:
         coded_image=exclude_kita(image,round_state) if sanma else image
         remaining_wall=round_state.get('remaining',{}).get('value')
         force_hand_rescan=bool(request.get('force_hand_rescan'))
-        coded=recognize_frame(coded_image,expected,hand_right=150+(14-3*count)*67.5+35,selection_only=request.get('selection') in ('riichi','post_call'),retry_river_scales=not request.get('fast_rivers',False),river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos)
+        force_river_decode=bool(request.get('force_river_decode'))
+        coded=recognize_frame(coded_image,expected,hand_right=150+(14-3*count)*67.5+35,selection_only=request.get('selection') in ('riichi','post_call'),retry_river_scales=not request.get('fast_rivers',False),river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos,force_river_decode=force_river_decode)
         native_coded_image=coded_image if image is native_image else (exclude_kita(native_image,round_state) if sanma else native_image)
         retry_own_meld_faces(coded,native_coded_image,scale)
         if request.get('auto_meld_count'):
@@ -303,7 +318,7 @@ for line in sys.stdin:
                 detected_count=len(inferred['groups'])
                 if detected_count!=count:
                     count=detected_count
-                    coded=recognize_frame(coded_image,None,hand_right=150+(14-3*count)*67.5+35,retry_river_scales=True,river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos)
+                    coded=recognize_frame(coded_image,None,hand_right=150+(14-3*count)*67.5+35,retry_river_scales=True,river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos,force_river_decode=force_river_decode)
         refine_native_regions(coded,native_coded_image,scale,skip_own_melds=True,same_pixels=(image is native_image))
         river_tracker.accept_refined(coded.get('rivers',{}),coded_image,(river_identity,))
         coded_at=perf_counter()
@@ -328,6 +343,27 @@ for line in sys.stdin:
         # matching resumes on the subsequent full effect-confirmation frame.
         controls,controls_ms=controls_future.result() if controls_future else ({},0)
         controls_at=perf_counter()
+        # Whenever PASS action button is visible OR any seat's meld count increased
+        # (a CHI/PENG/GANG removes the called tile from the discarder's river), never rely
+        # on fast-path river cache: force a real incremental decode on reused seats.
+        cur_meld_counts={'self':len(coded['own_melds'].get('groups',[])) if coded['own_melds'].get('complete') else None}
+        for pos,om in coded['opponent_melds'].items():
+            cur_meld_counts[pos]=len(om.get('groups',[])) if om.get('complete') else None
+        prev_meld_counts=last_meld_counts.get(river_identity)
+        meld_increased=prev_meld_counts is not None and any(
+            isinstance(cur_meld_counts.get(p),int) and isinstance(prev_meld_counts.get(p),int) and cur_meld_counts[p]>prev_meld_counts[p]
+            for p in cur_meld_counts
+        )
+        if river_identity is not None and all(isinstance(v,int) for v in cur_meld_counts.values()):
+            last_meld_counts.clear()
+            last_meld_counts[river_identity]=cur_meld_counts
+        if (controls.get('PASS') or meld_increased) and not force_river_decode and coded.get('rivers'):
+            reused_seats=[p for p,e in coded['rivers'].items() if e.get('fast_path_reused')]
+            if reused_seats:
+                refreshed=river_tracker.read(coded_image,(river_identity,),True,exclude_position=empty_pos,force_decode=True,positions=reused_seats)
+                coded['rivers'].update(refreshed)
+                refine_native_regions({'rivers':refreshed},native_coded_image,scale,skip_own_melds=True,same_pixels=(image is native_image))
+                river_tracker.accept_refined(refreshed,coded_image,(river_identity,))
         round_at=perf_counter()
         auto_win=read_auto_win(image,sanma=sanma)
         result={**coded,'result_page':result_page,'id':request['id'],'controls':controls,'round':round_state,'auto_win':auto_win,'auto_kita':read_auto_kita(image,sanma),'time_reserve':read_time_reserve(image),
@@ -343,7 +379,7 @@ for line in sys.stdin:
                 not round_state.get('seat_identity',{}).get('verified') and not result['hand'].get('tiles')):
                 start=recognize_start(image,lobby_only=True)
                 if start.get('page')=='lobby':
-                    seat_key=seat_map=last_sanma_round=None
+                    reset_seat_state()
                     result['start_page']=start
                     result['terminal_phase']={'name':'lobby','controls':{}}
                     if result_archive.nickname.observe(native_image,'lobby',request['id']):
@@ -357,6 +393,7 @@ for line in sys.stdin:
             result.update(entryTable=True,terminal_phase=terminal,settlement=entry_settlement)
         if len(result['hand'].get('tiles') or ())>=2 and not result_page and not result.get('settlement',{}).get('complete') and result.get('terminal_phase',{}).get('name') not in ('match_end','settlement','lobby') and result_archive.nickname.observe(native_image,'table',request['id']):
             result['nicknameUpdate']=result_archive.nickname.pack()
+        if result_archive.nickname.text:result['account']=result_archive.nickname.text
         result=restore_coordinates(result,scale)
     except Exception as error:
         result={'id':request.get('id'),'error':str(error)}
