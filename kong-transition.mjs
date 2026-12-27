@@ -11,7 +11,8 @@ export function verifyKongDraw(decision,before,after,{localOnly=false}={}){
  if(!['GANG','ANGANG','BUGANG','KITA'].includes(kind))throw Error('Kong decision required');
  const a=before.round,b=after.round;
  if(!before.hand?.complete||!after.hand?.complete||!a?.seat_identity?.verified||!b?.seat_identity?.verified)throw Error('Incomplete kong observation');
- if(a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||!same(a.counters,b.counters)||!same(a.seat_identity.seats,b.seat_identity.seats))throw Error('Kong round changed');
+ const sticksRegressed=Number.isInteger(a.counters?.riichi_sticks)&&Number.isInteger(b.counters?.riichi_sticks)&&b.counters.riichi_sticks<a.counters.riichi_sticks;
+ if(a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||a.counters?.honba!==b.counters?.honba||sticksRegressed||!same(a.seat_identity.seats,b.seat_identity.seats))throw Error('Kong round changed');
  const oldWall=observedWall(a),newWall=observedWall(b);
  const wallDelta=Number.isInteger(oldWall)&&Number.isInteger(newWall)?oldWall-newWall:null;
  const oneDraw=wallDelta===1;

@@ -6,7 +6,6 @@ import {
   renderDailyPtChart,
   renderReplaySparkline,
   renderLiveValueChart,
-  renderLiveWinChart,
 } from './charts.js';
 import {
   soundFx,
@@ -138,28 +137,100 @@ function saveJsonStorage(key, val) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
 }
 
+const DEFAULT_LAUNCH = Object.freeze({
+  players: 4,
+  scheduledWinds: 1,
+  room: null,
+  fastStart: false,
+  shortOnly: false,
+  singleMatch: false,
+  saveAllScreenshots: false,
+  naku: true,
+  windowId: null,
+});
+
+function loadSavedLaunch() {
+  const saved = loadJsonStorage('tingfeng-ui-launch-prefs', null);
+  if (!saved || typeof saved !== 'object') return {...DEFAULT_LAUNCH};
+  return {
+    players: Number(saved.players) === 3 ? 3 : 4,
+    scheduledWinds: Number(saved.scheduledWinds) === 2 ? 2 : 1,
+    room: ['bronze', 'silver', 'gold', 'jade'].includes(saved.room) ? saved.room : null,
+    fastStart: Boolean(saved.fastStart),
+    shortOnly: Boolean(saved.shortOnly),
+    singleMatch: Boolean(saved.singleMatch),
+    saveAllScreenshots: Boolean(saved.saveAllScreenshots),
+    naku: saved.naku === undefined ? true : Boolean(saved.naku),
+    windowId: null,
+  };
+}
+
+function saveLaunchPrefs(launch) {
+  const {windowId, ...persistable} = launch;
+  saveJsonStorage('tingfeng-ui-launch-prefs', persistable);
+}
+
+function buildLocalCommandPreview(opt) {
+  const args = [opt.players === 3 ? '-3' : '-4'];
+  if (opt.scheduledWinds === 2) args.push('-h');
+  if (opt.room) {
+    const map = {bronze: '-b', silver: '-s', gold: '-g', jade: '-t'};
+    if (map[opt.room]) args.push(map[opt.room]);
+  }
+  if (opt.saveAllScreenshots) args.push('-d');
+  if (opt.fastStart) args.push('-f');
+  if (opt.shortOnly) args.push('-l');
+  if (opt.singleMatch) args.push('--single');
+  if (opt.naku === false) args.push('--no-naku');
+  if (opt.windowId) args.push('--window', String(opt.windowId));
+  return `node resident.mjs ${args.join(' ')}`;
+}
+
 // =========================================================================
 // App State
 // =========================================================================
 const state = {
   activeView: 'console',
+  theme: localStorage.getItem('tingfeng-ui-theme') === 'dark' ? 'dark' : 'light',
+  lowPower: localStorage.getItem('tingfeng-ui-lowpower') === 'on',
   versions: null,
-  launch: {
-    players: 4,
-    room: null,
-    fastStart: false,
-    shortOnly: false,
-    windowId: null,
-  },
+  launch: loadSavedLaunch(),
+  presets: [],
+  selectedPresetId: '',
   snapshot: null,
+  demoActive: false,
+  demoLive: null,
   logs: [],
   logCategory: 'all',
   logSearch: '',
   autoScroll: true,
   isProgrammaticScroll: false,
+  logsDirtyWhileCollapsed: false,
+  pendingLogBatch: [],
+  logFlushRaf: null,
+  pendingSnap: null,
+  snapFlushRaf: null,
+  uptimeTimer: null,
+  uptimeStartedAt: null,
+  chameleonReqId: 0,
+  renderCache: {
+    windowPickerKey: '',
+    doraKey: '',
+    seatsKey: '',
+    cluesKey: '',
+    beliefsKey: '',
+    riversKey: '',
+    handKey: '',
+    profileKey: '',
+    selfMeldsKey: '',
+    offersKey: '',
+    candKey: '',
+    waitsKey: '',
+    chartKey: '',
+  },
   lastWindowProbe: null,
   lastCutInSig: '',
-  liveChartMode: 'value',
+  liveChartMode: 'dual',
   liveRiversExpanded: false,
   liveEmoteCharId: null,
 
@@ -214,15 +285,79 @@ const state = {
 let ambientController = null;
 
 // =========================================================================
-// Sensory & Chameleon Palette Controls (Light Washi Shrine Only)
+// Sensory, Theme (Light Washi / Dark Tenryu), Low-Power & Chameleon Controls
 // =========================================================================
+function syncThemeButton() {
+  const isDark = state.theme === 'dark';
+  const btn = $('#theme-toggle-btn');
+  const ic = $('#theme-icon');
+  btn?.classList.toggle('is-active', isDark);
+  if (btn) btn.title = isDark ? '当前：天守夜幕（点击切换和纸日光 · D）' : '当前：和纸日光（点击切换天守夜幕 · D）';
+  if (ic) {
+    ic.innerHTML = isDark
+      ? '<circle cx="9" cy="9" r="3.4"/><path d="M9 2.3v1.6M9 14.1v1.6M2.3 9h1.6M14.1 9h1.6M4.2 4.2l1.2 1.2M12.6 12.6l1.2 1.2M13.8 4.2l-1.2 1.2M5.4 12.6l-1.2 1.2"/>'
+      : '<path d="M13.8 11.4A5.8 5.8 0 0 1 6.6 4.2a6 6 0 1 0 7.2 7.2Z"/>';
+  }
+}
+
+function applyTheme(nextTheme, {toast = false} = {}) {
+  state.theme = nextTheme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  try { localStorage.setItem('tingfeng-ui-theme', state.theme); } catch {}
+  syncThemeButton();
+  const {skin} = getActiveCompanionPair();
+  applyChameleonAura(skin);
+  // Refresh live chart colors immediately if visible
+  state.renderCache.chartKey = '';
+  if (state.demoActive && state.demoLive) {
+    renderLiveBoard(state.demoLive, false);
+  } else if (state.snapshot?.live) {
+    renderLiveBoard(state.snapshot.live, state.snapshot.running);
+  }
+  if (toast) {
+    showToast(state.theme === 'dark' ? '已切换至「天守夜幕」暗色主题' : '已切换至「和纸日光」亮色主题');
+  }
+}
+
+function applyLowPower(on, {toast = false} = {}) {
+  state.lowPower = Boolean(on);
+  document.body.classList.toggle('is-low-power', state.lowPower);
+  ambientController?.setLowPower?.(state.lowPower);
+  $('#lowpower-toggle-btn')?.classList.toggle('is-active', state.lowPower);
+  $('#ambient-toggle-btn')?.classList.toggle('is-active', !state.lowPower && Boolean(ambientController?.isEnabled?.()));
+  if (state.lowPower) {
+    const layer = $('#figure-parallax-layer');
+    if (layer) layer.style.transform = '';
+  }
+  if (toast) {
+    showToast(state.lowPower ? '已开启低耗挂机模式（关闭粒子与动画，降低 CPU/GPU 占用）' : '已关闭低耗挂机模式');
+  }
+}
+
 function initThemeAndSensory() {
-  document.documentElement.setAttribute('data-theme', 'light');
+  document.documentElement.setAttribute('data-theme', state.theme);
+  syncThemeButton();
 
   ambientController = createAmbientCanvas($('#ambient-canvas'));
-  $('#ambient-toggle-btn')?.classList.toggle('is-active', ambientController.isEnabled());
+  document.body.classList.toggle('is-low-power', state.lowPower);
+  $('#lowpower-toggle-btn')?.classList.toggle('is-active', state.lowPower);
+  $('#ambient-toggle-btn')?.classList.toggle('is-active', !state.lowPower && ambientController.isEnabled());
   $('#cutin-toggle-btn')?.classList.toggle('is-active', cutInSettings.isEnabled());
   $('#chameleon-toggle-btn')?.classList.toggle('is-active', state.chameleonEnabled);
+
+  document.addEventListener('visibilitychange', () => {
+    document.body.classList.toggle('is-page-hidden', document.hidden);
+  });
+
+  $('#theme-toggle-btn')?.addEventListener('click', () => {
+    soundFx.uiTick();
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark', {toast: true});
+  });
+
+  $('#lowpower-toggle-btn')?.addEventListener('click', () => {
+    soundFx.uiTick();
+    applyLowPower(!state.lowPower, {toast: true});
+  });
 
   $('#cutin-toggle-btn')?.addEventListener('click', () => {
     const next = !cutInSettings.isEnabled();
@@ -245,6 +380,7 @@ function initThemeAndSensory() {
   syncSoundBtn();
 
   $('#ambient-toggle-btn')?.addEventListener('click', () => {
+    if (state.lowPower) applyLowPower(false);
     const next = !ambientController.isEnabled();
     ambientController.setEnabled(next);
     $('#ambient-toggle-btn').classList.toggle('is-active', next);
@@ -303,24 +439,28 @@ function setPortraitImage(imgEl, url, {startOpacity = '0'} = {}) {
 }
 
 async function applyChameleonAura(skin) {
+  const reqId = ++state.chameleonReqId;
   const root = document.documentElement;
   $('#chameleon-toggle-btn')?.classList.toggle('is-active', state.chameleonEnabled);
   if (!state.chameleonEnabled || !skin) {
     root.style.removeProperty('--accent');
+    root.style.removeProperty('--on-accent');
     root.style.removeProperty('--accent-deep');
     root.style.removeProperty('--accent-hover');
     root.style.removeProperty('--accent-soft');
     root.style.removeProperty('--accent-border');
     root.style.removeProperty('--bg-mesh-1');
     root.style.removeProperty('--tile-edge');
-    root.style.setProperty('--companion-rgb', '15, 118, 110');
+    root.style.setProperty('--companion-rgb', state.theme === 'dark' ? '45, 212, 191' : '15, 118, 110');
     return;
   }
   const src = skin.assets?.full || skin.assets?.waitingroom || skin.assets?.bighead || skin.assets?.smallhead;
-  const col = await extractPortraitColor(src);
+  const col = await extractPortraitColor(src, state.theme);
+  if (reqId !== state.chameleonReqId || !state.chameleonEnabled) return;
   if (col?.rgb) {
     root.style.setProperty('--companion-rgb', col.rgb);
     root.style.setProperty('--accent', col.accent);
+    if (col.onAccent) root.style.setProperty('--on-accent', col.onAccent);
     root.style.setProperty('--accent-deep', col.accentDeep);
     root.style.setProperty('--accent-hover', col.accentHover);
     root.style.setProperty('--accent-soft', col.accentSoft);
@@ -384,9 +524,6 @@ function renderCompanionUI({animate = false} = {}) {
   const shrineAvatar = $('#companion-avatar-img');
   if (shrineAvatar) shrineAvatar.src = avatarUrl;
 
-  // In-game theatre displays the FULL character portrait (not cropped tiny avatar)
-  const boardFullImg = $('#board-companion-img');
-  setPortraitImage(boardFullImg, fullUrl, {startOpacity: '0'});
   if (state.liveEmoteCharId !== char.id) {
     state.liveEmoteCharId = char.id;
     const emo = getRandomEmote(char);
@@ -430,12 +567,6 @@ function patCompanion(event) {
     stage.classList.remove('is-patted');
     void stage.offsetWidth;
     stage.classList.add('is-patted');
-  }
-  const liveStage = $('#board-companion-cameo');
-  if (liveStage) {
-    liveStage.classList.remove('is-patted');
-    void liveStage.offsetWidth;
-    liveStage.classList.add('is-patted');
   }
   soundFx.softChime();
 
@@ -554,21 +685,91 @@ function switchView(viewName, {toggle = false} = {}) {
 }
 
 // =========================================================================
-// Launch Form & Multi-Window Picker
+// Launch Form, Presets & Multi-Window Picker
 // =========================================================================
-function syncFormFromLaunch() {
+function findMatchingPresetId(launch) {
+  for (const p of state.presets) {
+    const o = p.options || {};
+    if (
+      (o.players === 3 ? 3 : 4) === launch.players &&
+      (Number(o.scheduledWinds) === 2 ? 2 : 1) === (launch.scheduledWinds === 2 ? 2 : 1) &&
+      (o.room || null) === (launch.room || null) &&
+      Boolean(o.fastStart) === Boolean(launch.fastStart) &&
+      Boolean(o.shortOnly) === Boolean(launch.shortOnly) &&
+      Boolean(o.singleMatch) === Boolean(launch.singleMatch) &&
+      Boolean(o.saveAllScreenshots) === Boolean(launch.saveAllScreenshots) &&
+      (o.naku === undefined ? true : Boolean(o.naku)) === Boolean(launch.naku)
+    ) {
+      return p.id;
+    }
+  }
+  return '';
+}
+
+function renderPresetsSelect() {
+  const sel = $('#preset-select');
+  const delBtn = $('#preset-delete-btn');
+  if (!sel) return;
+  const builtin = state.presets.filter(p => p.builtin);
+  const custom = state.presets.filter(p => !p.builtin);
+  const parts = ['<option value="">自定义配置</option>'];
+  if (custom.length) {
+    parts.push(`<optgroup label="我的预设">${custom.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</optgroup>`);
+  }
+  if (builtin.length) {
+    parts.push(`<optgroup label="内置预设">${builtin.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</optgroup>`);
+  }
+  sel.innerHTML = parts.join('');
+  const matched = state.selectedPresetId && state.presets.some(p => p.id === state.selectedPresetId)
+    ? state.selectedPresetId
+    : findMatchingPresetId(state.launch);
+  state.selectedPresetId = matched;
+  sel.value = matched;
+  const activePreset = state.presets.find(p => p.id === matched);
+  if (delBtn) delBtn.hidden = !(activePreset && !activePreset.builtin);
+}
+
+async function loadPresetsList() {
+  try {
+    const res = await apiJson('/api/presets');
+    state.presets = Array.isArray(res.items) ? res.items : [];
+    renderPresetsSelect();
+  } catch {}
+}
+
+function syncFormFromLaunch({persist = true} = {}) {
   const l = state.launch;
   $$('[data-field="players"]').forEach(b => b.classList.toggle('is-active', Number(b.dataset.value) === l.players));
+  $$('[data-field="scheduledWinds"]').forEach(b => b.classList.toggle('is-active', Number(b.dataset.value) === (l.scheduledWinds === 2 ? 2 : 1)));
   $$('[data-field="room"]').forEach(b => b.classList.toggle('is-active', (b.dataset.value || null) === l.room));
-  $('#opt-fast-start').checked = l.fastStart;
-  $('#opt-short-only').checked = l.shortOnly;
+  if ($('#opt-naku')) $('#opt-naku').checked = l.naku !== false;
+  if ($('#opt-single-match')) $('#opt-single-match').checked = Boolean(l.singleMatch);
+  if ($('#opt-fast-start')) $('#opt-fast-start').checked = Boolean(l.fastStart);
+  if ($('#opt-short-only')) $('#opt-short-only').checked = Boolean(l.shortOnly);
+  if ($('#opt-save-screenshots')) $('#opt-save-screenshots').checked = Boolean(l.saveAllScreenshots);
+  const cmdEl = $('#launch-cmd-preview');
+  if (cmdEl) cmdEl.textContent = buildLocalCommandPreview(l);
+  if (persist) saveLaunchPrefs(l);
+  state.selectedPresetId = findMatchingPresetId(l);
+  renderPresetsSelect();
   renderWindowPicker();
 }
 
-function renderWindowPicker() {
+function renderWindowPicker(force = false) {
   const box = $('#window-picker');
   if (!box) return;
   const res = state.lastWindowProbe;
+  const disabled = Boolean(state.snapshot?.running);
+  const key = JSON.stringify([
+    disabled,
+    state.launch.windowId,
+    res?.ok ?? null,
+    res?.hint ?? '',
+    (res?.windows || []).map(w => [w.id, w.title, w.minimized, w.foreground]),
+  ]);
+  if (!force && key === state.renderCache.windowPickerKey) return;
+  state.renderCache.windowPickerKey = key;
+
   if (!res) {
     box.innerHTML = `<div class="window-status-line"><span class="win-dot"></span><span>点击刷新检测雀魂窗口</span></div>`;
     return;
@@ -587,6 +788,8 @@ function renderWindowPicker() {
     const w = windows[0];
     state.launch.windowId = w.id;
     const tag = w.minimized ? '最小化' : w.foreground ? '前台' : '后台';
+    const cmdEl = $('#launch-cmd-preview');
+    if (cmdEl) cmdEl.textContent = buildLocalCommandPreview(state.launch);
     box.innerHTML = `
       <div class="window-status-line is-ready">
         <span class="win-dot"></span>
@@ -598,7 +801,6 @@ function renderWindowPicker() {
   if (state.launch.windowId && !windows.some(w => w.id === state.launch.windowId)) {
     state.launch.windowId = null;
   }
-  const disabled = Boolean(state.snapshot?.running);
   const note = state.launch.windowId
     ? `已选定 HWND ${state.launch.windowId}（共 ${windows.length} 个窗口）`
     : `检测到 ${windows.length} 个雀魂窗口，请点选目标窗口`;
@@ -626,7 +828,9 @@ function renderWindowPicker() {
         const id = Number(btn.dataset.windowId);
         if (!Number.isSafeInteger(id) || id <= 0) return;
         state.launch.windowId = id;
-        renderWindowPicker();
+        const cmdEl = $('#launch-cmd-preview');
+        if (cmdEl) cmdEl.textContent = buildLocalCommandPreview(state.launch);
+        renderWindowPicker(true);
         soundFx.uiTick();
         showToast(`已选定目标窗口 HWND ${id}`);
       });
@@ -665,6 +869,73 @@ function parsePercentNumber(str) {
   return m ? Math.max(0, Math.min(100, Number(m[1]))) : null;
 }
 
+function formatUptimeDuration(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad2 = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad2(m)}:${pad2(s)}` : `${pad2(m)}:${pad2(s)}`;
+}
+
+function resetLiveRenderCache() {
+  state.renderCache.doraKey = '';
+  state.renderCache.seatsKey = '';
+  state.renderCache.cluesKey = '';
+  state.renderCache.beliefsKey = '';
+  state.renderCache.riversKey = '';
+  state.renderCache.handKey = '';
+  state.renderCache.profileKey = '';
+  state.renderCache.selfMeldsKey = '';
+  state.renderCache.offersKey = '';
+  state.renderCache.candKey = '';
+  state.renderCache.waitsKey = '';
+  state.renderCache.chartKey = '';
+}
+
+function syncUptimeTimer(running, startedAt) {
+  const pill = $('#global-uptime-pill');
+  if (!pill) return;
+  const stopTimer = () => {
+    pill.hidden = true;
+    state.uptimeStartedAt = null;
+    if (state.uptimeTimer) {
+      clearInterval(state.uptimeTimer);
+      state.uptimeTimer = null;
+    }
+  };
+  if (!running || !startedAt) {
+    stopTimer();
+    return;
+  }
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) {
+    stopTimer();
+    return;
+  }
+  const update = () => {
+    pill.textContent = formatUptimeDuration(Date.now() - startMs);
+  };
+  pill.hidden = false;
+  update();
+  if (!state.uptimeTimer || state.uptimeStartedAt !== startedAt) {
+    if (state.uptimeTimer) clearInterval(state.uptimeTimer);
+    state.uptimeStartedAt = startedAt;
+    state.uptimeTimer = setInterval(update, 1000);
+  }
+}
+
+function scheduleRenderSnapshot(snap) {
+  state.pendingSnap = snap;
+  if (state.snapFlushRaf) return;
+  state.snapFlushRaf = requestAnimationFrame(() => {
+    state.snapFlushRaf = null;
+    const latest = state.pendingSnap;
+    state.pendingSnap = null;
+    if (latest) renderSnapshot(latest);
+  });
+}
+
 function renderSnapshot(snap) {
   if (!snap) return;
   const prevAcct = state.snapshot?.live?.account;
@@ -673,13 +944,22 @@ function renderSnapshot(snap) {
   if (snap.versions) {
     state.versions = snap.versions;
     const v = snap.versions;
-    $('#header-versions').textContent = `${v.interface}`;
+    const verEl = $('#header-versions');
+    if (verEl) {
+      verEl.textContent = `${v.interface}`;
+      verEl.title = `听风执牌 ${v.interface} · 四麻听风 ${v.tingfeng} · 三麻听元 ${v.tingyuan} · 识别 ${v.recognize} · 执行 ${v.execute}`;
+    }
     $('#yonma-engine-tag').textContent = `听风 ${v.tingfeng}`;
     $('#sanma-engine-tag').textContent = `听元 ${v.tingyuan}`;
   }
 
   const live = snap.live || {};
   const running = Boolean(snap.running);
+  if (running && state.demoActive) {
+    state.demoActive = false;
+    state.demoLive = null;
+  }
+  syncUptimeTimer(running, snap.startedAt);
   const stopAfter = Boolean(live.stopAfterMatch);
 
   // Per-account companion auto-switch
@@ -693,21 +973,31 @@ function renderSnapshot(snap) {
 
   if (running && snap.launchConfig) {
     const nextCfg = snap.launchConfig;
+    const nextWinds = Number(nextCfg.scheduledWinds) === 2 ? 2 : 1;
+    const nextNaku = nextCfg.naku === undefined ? true : Boolean(nextCfg.naku);
     const same =
       state.launch.players === nextCfg.players &&
+      state.launch.scheduledWinds === nextWinds &&
       state.launch.room === nextCfg.room &&
       state.launch.fastStart === nextCfg.fastStart &&
       state.launch.shortOnly === nextCfg.shortOnly &&
+      state.launch.singleMatch === Boolean(nextCfg.singleMatch) &&
+      state.launch.saveAllScreenshots === Boolean(nextCfg.saveAllScreenshots) &&
+      state.launch.naku === nextNaku &&
       state.launch.windowId === (nextCfg.windowId ?? null);
     if (!same) {
       state.launch = {
         players: nextCfg.players === 3 ? 3 : 4,
+        scheduledWinds: nextWinds,
         room: nextCfg.room || null,
         fastStart: Boolean(nextCfg.fastStart),
         shortOnly: Boolean(nextCfg.shortOnly),
+        singleMatch: Boolean(nextCfg.singleMatch),
+        saveAllScreenshots: Boolean(nextCfg.saveAllScreenshots),
+        naku: nextNaku,
         windowId: nextCfg.windowId ?? null,
       };
-      syncFormFromLaunch();
+      syncFormFromLaunch({persist: false});
     }
   }
 
@@ -729,6 +1019,9 @@ function renderSnapshot(snap) {
     if (snap.stopping) {
       pill.classList.add('is-warning');
       pillText.textContent = '停止中';
+    } else if (live.runtime?.frozenImage) {
+      pill.classList.add('is-warning');
+      pillText.textContent = '画面暂停';
     } else if (stopAfter) {
       pill.classList.add('is-warning');
       pillText.textContent = '本场后停';
@@ -741,7 +1034,7 @@ function renderSnapshot(snap) {
     pillText.textContent = `已退出 (${snap.exitCode})`;
   } else {
     pill.classList.add('is-idle');
-    pillText.textContent = '待机';
+    pillText.textContent = state.demoActive ? '界面演示' : '待机';
   }
 
   $('#console-action-bar').hidden = running;
@@ -753,13 +1046,15 @@ function renderSnapshot(snap) {
   $('#stop-after-label').textContent = stopAfter ? '已设打完停' : '打完本场';
   $('#topbar-stop-after-btn').textContent = stopAfter ? '已设打完停' : '打完本场';
 
+  // Allow second click during `stopping` to escalate to force tree-kill cleanly
   const stopBtn = $('#stop-btn');
-  if (stopBtn) stopBtn.disabled = Boolean(snap.stopping);
+  if (stopBtn) stopBtn.disabled = false;
   const topStopBtn = $('#topbar-stop-btn');
-  if (topStopBtn) topStopBtn.disabled = Boolean(snap.stopping);
-  $('#stop-btn-label').textContent = snap.stopping ? '停止中…' : '立即停止';
+  if (topStopBtn) topStopBtn.disabled = false;
+  $('#stop-btn-label').textContent = snap.stopping ? '强制终止' : '立即停止';
+  if (topStopBtn) topStopBtn.textContent = snap.stopping ? '强制终止' : '立即停止';
 
-  $$('#launch-form [data-field], #launch-form input[type="checkbox"]').forEach(el => {
+  $$('#launch-form [data-field], #launch-form input[type="checkbox"], #preset-select, #preset-delete-btn').forEach(el => {
     el.disabled = running;
   });
   renderWindowPicker();
@@ -798,15 +1093,15 @@ function renderSnapshot(snap) {
       popBoardEmote(emote);
       triggerOwnWinCelebration({
         ...live.lastOwnWin,
-        charName: char?.name || '执牌侍者',
-        emoteUrl: emote?.url || '',
-        ambient: ambientFx,
+        charName: char?.nameChs || '执牌侍者',
+        emoteUrl: emote || '',
+        ambient: ambientController,
       });
     }
   }
   state.lastOwnWinInitialized = true;
 
-  renderLiveBoard(live, running);
+  renderLiveBoard(state.demoActive && !running && state.demoLive ? state.demoLive : live, running);
 }
 
 function renderPipeline(checks) {
@@ -960,6 +1255,30 @@ function normalizeUiWaitItem(raw) {
   return {tile, label, detail, remaining, furiten, furitenText};
 }
 
+function doraTileFromIndicator(ind = '', sanma = false) {
+  const safe = String(ind ?? '').trim();
+  if (/^[WBT][0-9]$/.test(safe)) {
+    const suit = safe[0];
+    const n = safe[1] === '0' ? 5 : Number(safe[1]);
+    if (sanma && suit === 'W') return n === 1 ? 'W9' : 'W1';
+    return `${suit}${n === 9 ? 1 : n + 1}`;
+  }
+  if (/^Z[1-7]$/.test(safe)) {
+    const n = Number(safe[1]);
+    if (n <= 4) return `Z${n === 4 ? 1 : n + 1}`;
+    return `Z${n === 7 ? 5 : n + 1}`;
+  }
+  return null;
+}
+
+function describeFoldTendency(pct) {
+  if (pct >= 75) return '强兜牌防守';
+  if (pct >= 50) return '偏防守';
+  if (pct >= 25) return '攻防折衷';
+  if (pct >= 8) return '偏进攻';
+  return '全力进攻';
+}
+
 function renderLiveBoard(live, running) {
   const effectiveLive = live || {};
   const analysis = effectiveLive.analysis || null;
@@ -980,28 +1299,59 @@ function renderLiveBoard(live, running) {
   const goalHudEl = $('#live-goal-hud');
   if (goalHudEl) goalHudEl.hidden = !hasBoard;
   $('#unified-stage-body')?.classList.toggle('is-live', hasBoard);
+  const exitDemoBtn = $('#exit-demo-btn');
+  if (exitDemoBtn) exitDemoBtn.hidden = !(state.demoActive && !running);
 
-  const stats = live?.stats || {};
+  const stats = effectiveLive?.stats || {};
+  const rt = effectiveLive?.runtime || {};
   $('#stat-decisions').textContent = String(stats.decisions ?? 0);
   $('#stat-hands').textContent = String(stats.hands ?? 0);
   $('#stat-recoveries').textContent = String(stats.recoveries ?? 0);
-  $('#stat-errors').textContent = String(stats.errors ?? 0);
-  $('#live-status-caption').textContent = live?.statusText || (running ? '运行中…' : '听风执牌就绪');
+  const errCount = Number(stats.errors ?? 0);
+  $('#stat-errors').textContent = String(errCount);
+  $('#stat-errors-btn')?.classList.toggle('has-errors', errCount > 0);
+  $('#live-status-caption').textContent = effectiveLive?.statusText || (running ? '运行中…' : '听风执牌就绪');
+
+  const avgMsWrap = $('#stat-avg-ms-wrap');
+  const avgMsEl = $('#stat-avg-ms');
+  if (avgMsWrap && avgMsEl) {
+    const msVal = rt.avgDecisionMs ?? rt.lastDecisionMs ?? analysis?.search?.elapsedMs ?? null;
+    avgMsWrap.hidden = msVal == null;
+    if (msVal != null) {
+      avgMsEl.textContent = msVal >= 1000 ? `${(msVal / 1000).toFixed(2)}s` : `${msVal}ms`;
+    }
+  }
+  const engWrap = $('#stat-engine-meta-wrap');
+  const engEl = $('#stat-engine-meta');
+  if (engWrap && engEl) {
+    const budget = rt.activeBudget || analysis?.search?.budgetId || '';
+    const nodes = rt.lastNodes ?? analysis?.search?.nodes ?? null;
+    const parts = [];
+    if (budget) parts.push(budget);
+    if (nodes != null) parts.push(`${nodes.toLocaleString('zh-CN')} 节点`);
+    engWrap.hidden = parts.length === 0;
+    if (parts.length) engEl.textContent = parts.join(' · ');
+  }
 
   const readonlyPill = $('#live-readonly-pill');
   if (readonlyPill) readonlyPill.hidden = !hasBoard;
 
   if (!hasBoard) {
-    $('#live-round-title').textContent = running ? (live?.phaseLabel || '等待接入牌局') : '未接入牌局';
-    $('#live-round-meta').textContent = running ? (live?.statusText || '') : '';
+    $('#live-round-title').textContent = running ? (effectiveLive?.phaseLabel || '等待接入牌局') : '未接入牌局';
+    $('#live-round-meta').textContent = running ? (effectiveLive?.statusText || '') : '';
     $('#live-seat-wind').hidden = true;
     $('#live-shanten-badge').hidden = true;
     $('#live-posture-badge').hidden = true;
     $('#live-dora-wrap').hidden = true;
+    const wm = $('#live-wall-meter');
+    if (wm) wm.hidden = true;
+    resetLiveRenderCache();
     return;
   }
 
-  // Round header & live shanten / posture badges
+  const isSanma = (analysis?.table?.players === 3) || (effectiveLive.scores?.length === 3);
+
+  // Round header & live shanten / posture badges + wall progress meter
   if (effectiveLive.round) {
     $('#live-round-title').textContent = `${effectiveLive.round.wind}${effectiveLive.round.hand}局 · ${effectiveLive.round.honba}本场`;
     const metaParts = [];
@@ -1009,6 +1359,21 @@ function renderLiveBoard(live, running) {
     if (rem != null) metaParts.push(`余牌 ${rem}`);
     if (effectiveLive.riichiSticks != null) metaParts.push(`供托 ${effectiveLive.riichiSticks}`);
     $('#live-round-meta').textContent = metaParts.join(' · ') || '对局进行中';
+
+    const wallMeter = $('#live-wall-meter');
+    const wallFill = $('#live-wall-meter-fill');
+    if (wallMeter && wallFill) {
+      if (rem != null) {
+        const maxWall = isSanma ? 55 : 70;
+        const pct = Math.max(0, Math.min(100, Math.round((rem / maxWall) * 100)));
+        wallMeter.hidden = false;
+        wallMeter.classList.toggle('is-low', rem <= 14);
+        wallMeter.title = `剩余牌山 ${rem} / ${maxWall} 张（${pct}%）`;
+        wallFill.style.width = `${pct}%`;
+      } else {
+        wallMeter.hidden = true;
+      }
+    }
 
     const windBadge = $('#live-seat-wind');
     if (effectiveLive.round.selfWind) {
@@ -1026,7 +1391,7 @@ function renderLiveBoard(live, running) {
     shBadge.hidden = !shLabel;
     if (shLabel) {
       shBadge.textContent = shLabel;
-      shBadge.className = `seal-tag ${shantenNum === 0 ? 'is-vermilion' : 'is-jade'}`;
+      shBadge.className = `seal-tag ${shantenNum === 0 ? 'is-gold' : 'is-jade'}`;
     }
   }
 
@@ -1040,7 +1405,7 @@ function renderLiveBoard(live, running) {
     } else if (analysis?.yakumanNames?.length) {
       postureText = `役满冲刺`;
       postureCls = 'is-vermilion';
-    } else if (analysis?.policy === 'defense') {
+    } else if (analysis?.policy === 'defense' || (analysis?.foldProbability != null && analysis.foldProbability > 50)) {
       postureText = '防守避铳';
       postureCls = 'is-info';
     } else if (analysis?.actionMeta?.kind === 'LIZHI' || effectiveLive.decision?.actionText?.startsWith('立直')) {
@@ -1062,69 +1427,170 @@ function renderLiveBoard(live, running) {
 
   const dora = (effectiveLive.round?.dora?.length ? effectiveLive.round.dora : analysis?.dora) || [];
   $('#live-dora-wrap').hidden = dora.length === 0;
-  $('#live-dora-tiles').innerHTML = dora.length ? renderTileListHtml(dora, {size: 'sm'}) : '';
+  const doraKey = `${isSanma ? '3' : '4'}|${dora.join(',')}`;
+  if (doraKey !== state.renderCache.doraKey) {
+    state.renderCache.doraKey = doraKey;
+    $('#live-dora-tiles').innerHTML = dora.length
+      ? dora.map(ind => {
+          const actual = doraTileFromIndicator(ind, isSanma);
+          const tip = actual
+            ? `指示牌 ${tileCodeToChinese(ind)} → 宝牌 ${tileCodeToChinese(actual)}`
+            : `宝牌指示 ${tileCodeToChinese(ind)}`;
+          return renderTileHtml(ind, {size: 'sm', title: tip});
+        }).join('')
+      : '';
+  }
 
-  // 1. Seats, Scores, Opponent Tenpai Rate & Latest Turn Discard (+ optional full river drawer)
+  // 1. Seats, Scores, Ranks, Point Diff, Opponent Tenpai Rate & Latest Turn Discard
   const tableSeats = analysis?.table?.seats || [];
   const latestMap = effectiveLive.latestTurnDiscards || {};
   const scoreMap = new Map((effectiveLive.scores || []).map(sc => [sc.wind, sc]));
-  const seatCards = tableSeats.length
+  const seatCount = tableSeats.length || effectiveLive.scores?.length || 4;
+  const rawScoreEntries = tableSeats.length
+    ? tableSeats.map(s => ({wind: s.windLabel, isSelf: s.isSelf, pts: s.score ?? scoreMap.get(s.windLabel)?.score ?? null}))
+    : (effectiveLive.scores || []).map(sc => ({wind: sc.wind, isSelf: sc.isSelf, pts: sc.score}));
+  const selfPts = rawScoreEntries.find(x => x.isSelf)?.pts ?? null;
+  const rankedByPts = [...rawScoreEntries]
+    .filter(x => Number.isFinite(x.pts))
+    .sort((a, b) => b.pts - a.pts);
+  const rankByWind = new Map();
+  rankedByPts.forEach((entry, idx) => rankByWind.set(entry.wind, idx + 1));
+
+  const renderRankTag = wind => {
+    const r = rankByWind.get(wind);
+    if (!r) return '';
+    const cls = r === 1 ? 'is-rank-1' : r === seatCount ? 'is-rank-last' : '';
+    return `<span class="seat-rank-badge ${cls}" title="当前第 ${r} 位">${r}</span>`;
+  };
+  const renderDiffTag = (pts, isSelf) => {
+    if (isSelf || !Number.isFinite(pts) || !Number.isFinite(selfPts)) return '';
+    const diff = pts - selfPts;
+    if (diff === 0) return `<span class="seat-diff-pill">平点</span>`;
+    const sign = diff > 0 ? '+' : '';
+    return `<span class="seat-diff-pill ${diff > 0 ? 'is-behind' : 'is-ahead'}" title="与自家点差">${sign}${(diff / 1000).toFixed(1)}k</span>`;
+  };
+
+  const seatsKey = tableSeats.length
     ? tableSeats.map(s => {
         const scObj = scoreMap.get(s.windLabel);
-        const pts = s.score ?? scObj?.score ?? null;
-        const dangerCls = s.isSelf ? 'is-self' : s.dangerLevel === 'danger' ? 'is-danger' : s.dangerLevel === 'caution' ? 'is-caution' : '';
+        const pts = s.score ?? scObj?.score ?? '';
         const latest = latestMap[s.windLabel] || s.latestDiscard || null;
-        const readyChip = !s.isSelf && s.readyProb != null
-          ? `<span class="seat-ready-chip ${s.readyProb >= 60 ? 'is-danger' : s.readyProb >= 25 ? 'is-caution' : 'is-safe'}" title="引擎估计对手当前听牌概率">听 ${s.readyProb >= 99.5 ? '100' : s.readyProb.toFixed(0)}%</span>`
-          : '';
-        const riskChip = !s.isSelf && s.pRon != null && s.pRon >= 0.1
-          ? `<span class="seat-risk-chip ${s.pRon >= 3.5 ? 'is-danger' : s.pRon >= 1.2 ? 'is-caution' : 'is-safe'}" title="对当前弃牌的放铳估计">铳 ${s.pRon.toFixed(1)}%</span>`
-          : '';
-        const payoutMeta = !s.isSelf && s.meanPoints != null && s.meanPoints > 0
-          ? `<span class="seat-payout-meta tabular-nums" title="对手和牌期望打点">均${(s.meanPoints / 1000).toFixed(1)}k</span>`
-          : '';
-        const latestHtml = latest?.tile
-          ? `<div class="seat-latest-discard" title="本巡最新弃牌：${escapeHtml(tileCodeToChinese(latest.tile))}${latest.riichi ? '（立直）' : latest.tsumogiri ? '（摸切）' : '（手切）'}">
-               ${renderTileHtml(latest.tile, {size: 'sm', rotated: Boolean(latest.riichi), riichi: Boolean(latest.riichi), dimmed: Boolean(latest.tsumogiri)})}
-               <span class="seat-discard-mode">${latest.riichi ? '立直' : latest.tsumogiri ? '摸切' : '手切'}</span>
-             </div>`
-          : `<div class="seat-latest-discard is-empty"><span>—</span></div>`;
-        return `
-          <div class="live-seat-card ${dangerCls}">
-            <div class="live-seat-info">
-              <div class="live-seat-top">
-                <span class="seat-w">${escapeHtml(s.windLabel)}家${s.isSelf ? '·自' : (s.posLabel ? `·${s.posLabel[0]}` : '')}</span>
-                <div class="live-seat-badges">
-                  ${s.riichi ? '<span class="seat-mini-tag is-riichi">立直</span>' : ''}
-                  ${s.melds?.length ? `<span class="seat-mini-tag is-meld">副${s.melds.length}</span>` : ''}
-                  ${s.kitas > 0 ? `<span class="seat-mini-tag is-kita">北${s.kitas}</span>` : ''}
-                </div>
-              </div>
-              <div class="live-seat-pts tabular-nums">${pts != null ? pts.toLocaleString('zh-CN') : '—'}</div>
-              <div class="live-seat-telemetry tabular-nums">
-                ${readyChip}${riskChip}${payoutMeta}
-              </div>
-            </div>
-            ${latestHtml}
-          </div>
-        `;
-      }).join('')
+        return `${s.windLabel}:${pts}:${s.dangerLevel}:${s.riichi ? 1 : 0}:${s.melds?.length || 0}:${s.kitas || 0}:${s.readyProb ?? ''}:${s.pRon ?? ''}:${s.meanPoints ?? ''}:${latest?.tile ?? ''}:${latest?.riichi ? 1 : 0}:${latest?.tsumogiri ? 1 : 0}`;
+      }).join('|')
     : (effectiveLive.scores || []).map(sc => {
         const latest = latestMap[sc.wind] || null;
-        const latestHtml = latest?.tile
-          ? `<div class="seat-latest-discard">${renderTileHtml(latest.tile, {size: 'sm', rotated: Boolean(latest.riichi), riichi: Boolean(latest.riichi), dimmed: Boolean(latest.tsumogiri)})}<span class="seat-discard-mode">${latest.riichi ? '立直' : latest.tsumogiri ? '摸切' : '手切'}</span></div>`
-          : `<div class="seat-latest-discard is-empty"><span>—</span></div>`;
-        return `
-          <div class="live-seat-card ${sc.isSelf ? 'is-self' : ''}">
-            <div class="live-seat-info">
-              <div class="live-seat-top"><span class="seat-w">${escapeHtml(sc.wind)}家${sc.isSelf ? '·自' : ''}</span></div>
-              <div class="live-seat-pts tabular-nums">${sc.score.toLocaleString('zh-CN')}</div>
+        return `s:${sc.wind}:${sc.score}:${sc.isSelf ? 1 : 0}:${latest?.tile ?? ''}:${latest?.riichi ? 1 : 0}:${latest?.tsumogiri ? 1 : 0}`;
+      }).join('|');
+
+  if (seatsKey !== state.renderCache.seatsKey) {
+    state.renderCache.seatsKey = seatsKey;
+    const seatCards = tableSeats.length
+      ? tableSeats.map(s => {
+          const scObj = scoreMap.get(s.windLabel);
+          const pts = s.score ?? scObj?.score ?? null;
+          const dangerCls = s.isSelf ? 'is-self' : s.dangerLevel === 'danger' ? 'is-danger' : s.dangerLevel === 'caution' ? 'is-caution' : '';
+          const latest = latestMap[s.windLabel] || s.latestDiscard || null;
+          const readyChip = !s.isSelf && s.readyProb != null
+            ? `<span class="seat-ready-chip ${s.readyProb >= 60 ? 'is-danger' : s.readyProb >= 25 ? 'is-caution' : 'is-safe'}" title="引擎估计对手当前听牌概率：${s.readyProb >= 99.5 ? '100' : s.readyProb.toFixed(0)}%">听${s.readyProb >= 99.5 ? '100' : s.readyProb.toFixed(0)}%</span>`
+            : '';
+          const riskChip = !s.isSelf && s.pRon != null && s.pRon >= 0.1
+            ? `<span class="seat-risk-chip ${s.pRon >= 3.5 ? 'is-danger' : s.pRon >= 1.2 ? 'is-caution' : 'is-safe'}" title="对当前弃牌的放铳估计：${s.pRon.toFixed(1)}%">铳${s.pRon.toFixed(1)}%</span>`
+            : '';
+          const payoutMeta = !s.isSelf && s.meanPoints != null && s.meanPoints > 0
+            ? `<span class="seat-payout-meta tabular-nums" title="对手和牌期望打点：约 ${Math.round(s.meanPoints).toLocaleString('zh-CN')} 点">均${(s.meanPoints / 1000).toFixed(1)}k</span>`
+            : '';
+          const latestHtml = latest?.tile
+            ? `<div class="seat-latest-discard" title="本巡最新弃牌：${escapeHtml(tileCodeToChinese(latest.tile))}${latest.riichi ? '（立直）' : latest.tsumogiri ? '（摸切）' : '（手切）'}">
+                 ${renderTileHtml(latest.tile, {size: 'sm', rotated: Boolean(latest.riichi), riichi: Boolean(latest.riichi), dimmed: Boolean(latest.tsumogiri)})}
+                 <span class="seat-discard-mode">${latest.riichi ? '立直' : latest.tsumogiri ? '摸切' : '手切'}</span>
+               </div>`
+            : `<div class="seat-latest-discard is-empty"><span>—</span></div>`;
+          return `
+            <div class="live-seat-card ${dangerCls}">
+              <div class="live-seat-info">
+                <div class="live-seat-top">
+                  <span class="seat-w">${renderRankTag(s.windLabel)} ${escapeHtml(s.windLabel)}家${s.isSelf ? '·自' : (s.posLabel ? `·${s.posLabel[0]}` : '')}</span>
+                  <div class="live-seat-badges">
+                    ${s.riichi ? '<span class="seat-mini-tag is-riichi">立直</span>' : ''}
+                    ${s.melds?.length ? `<span class="seat-mini-tag is-meld">副${s.melds.length}</span>` : ''}
+                    ${s.kitas > 0 ? `<span class="seat-mini-tag is-kita">北${s.kitas}</span>` : ''}
+                  </div>
+                </div>
+                <div class="live-seat-pts-row tabular-nums">
+                  <span class="live-seat-pts">${pts != null ? pts.toLocaleString('zh-CN') : '—'}</span>
+                  ${renderDiffTag(pts, s.isSelf)}
+                </div>
+                <div class="live-seat-telemetry tabular-nums">
+                  ${readyChip}${riskChip}${payoutMeta}
+                </div>
+              </div>
+              ${latestHtml}
             </div>
-            ${latestHtml}
-          </div>
-        `;
-      }).join('');
-  $('#live-scores-strip').innerHTML = seatCards;
+          `;
+        }).join('')
+      : (effectiveLive.scores || []).map(sc => {
+          const latest = latestMap[sc.wind] || null;
+          const latestHtml = latest?.tile
+            ? `<div class="seat-latest-discard">${renderTileHtml(latest.tile, {size: 'sm', rotated: Boolean(latest.riichi), riichi: Boolean(latest.riichi), dimmed: Boolean(latest.tsumogiri)})}<span class="seat-discard-mode">${latest.riichi ? '立直' : latest.tsumogiri ? '摸切' : '手切'}</span></div>`
+            : `<div class="seat-latest-discard is-empty"><span>—</span></div>`;
+          return `
+            <div class="live-seat-card ${sc.isSelf ? 'is-self' : ''}">
+              <div class="live-seat-info">
+                <div class="live-seat-top"><span class="seat-w">${renderRankTag(sc.wind)} ${escapeHtml(sc.wind)}家${sc.isSelf ? '·自' : ''}</span></div>
+                <div class="live-seat-pts-row tabular-nums">
+                  <span class="live-seat-pts">${sc.score.toLocaleString('zh-CN')}</span>
+                  ${renderDiffTag(sc.score, sc.isSelf)}
+                </div>
+              </div>
+              ${latestHtml}
+            </div>
+          `;
+        }).join('');
+    const scoresStripEl = $('#live-scores-strip');
+    scoresStripEl.dataset.seats = String(tableSeats.length || effectiveLive.scores?.length || 4);
+    scoresStripEl.innerHTML = seatCards;
+  }
+
+  // 1b. --naku Call-Wait Clues Bar (v18 live inference & fake-pause counter)
+  const cluesBar = $('#live-naku-clues');
+  if (cluesBar) {
+    const clues = Array.isArray(effectiveLive.callWaitClues) ? effectiveLive.callWaitClues : [];
+    const fakePause = effectiveLive.fakePauseNotice;
+    const cluesKey = `${fakePause ? `${fakePause.time}|${fakePause.text}` : ''};${clues.map(c => `${c.time}|${c.tile || ''}|${c.status}|${c.text}`).join(';')}`;
+    if (cluesKey !== state.renderCache.cluesKey) {
+      state.renderCache.cluesKey = cluesKey;
+      if (clues.length || fakePause) {
+        cluesBar.hidden = false;
+        const itemsHtml = [
+          ...(fakePause ? [`<span class="naku-clue-chip is-fake" title="${escapeHtml(fakePause.time || '')}">${escapeHtml(fakePause.text)}</span>`] : []),
+          ...clues.map(c => `<span class="naku-clue-chip ${c.status === 'locked' ? 'is-locked' : ''}" ${c.tile ? `data-hover-tile="${escapeHtml(c.tile)}"` : ''} title="${escapeHtml(c.time || '')}">${escapeHtml(c.text)}</span>`),
+        ].join('');
+        cluesBar.innerHTML = `<span class="naku-clues-label">读牌线索</span>${itemsHtml}`;
+      } else {
+        cluesBar.hidden = true;
+        cluesBar.innerHTML = '';
+      }
+    }
+  }
+
+  // 1c. SOHTI-Prod Active Opponent Beliefs Panel (live inference cards)
+  const beliefsPanel = $('#live-beliefs-panel');
+  if (beliefsPanel) {
+    const beliefs = Array.isArray(analysis?.opponentBeliefs) && analysis.opponentBeliefs.length
+      ? analysis.opponentBeliefs
+      : (Array.isArray(effectiveLive.opponentBeliefs) ? effectiveLive.opponentBeliefs : []);
+    const beliefsKey = beliefs.map(b => `${b.seat}:${b.posLabel || ''}:${b.windLabel || ''}:${b.statusLabel}:${b.pTenpai}:${b.pRoncap}:${b.pFold}:${b.meanRonValue ?? ''}:${(b.tendencies || []).map(t => t.label).join(',')}:${(b.topWaits || []).map(w => `${w.tile}:${w.prob}:${w.value ?? ''}`).join(',')}:${(b.topPairs || []).map(p => `${p.tile}:${p.prob}`).join(',')}`).join('|');
+    if (beliefsKey !== state.renderCache.beliefsKey) {
+      state.renderCache.beliefsKey = beliefsKey;
+      if (beliefs.length) {
+        beliefsPanel.hidden = false;
+        beliefsPanel.innerHTML = renderOpponentBeliefsHtml(beliefs, {compact: true});
+      } else {
+        beliefsPanel.hidden = true;
+        beliefsPanel.innerHTML = '';
+      }
+    }
+  }
 
   const hasRivers = tableSeats.some(s => (s.river?.length || 0) > 0 || (s.melds?.length || 0) > 0 || (s.kitas || 0) > 0);
   const riverToggleBtn = $('#live-river-toggle');
@@ -1135,46 +1601,51 @@ function renderLiveBoard(live, running) {
     riverToggleBtn.querySelector('span').textContent = state.liveRiversExpanded ? '收起牌河' : '展开牌河';
     riversDrawer.hidden = !hasRivers || !state.liveRiversExpanded;
     if (hasRivers && state.liveRiversExpanded) {
-      riversDrawer.innerHTML = tableSeats.map(s => {
-        const riverHtml = s.river?.length
-          ? s.river.map(t => renderTileHtml(t.tile, {
-              size: 'xs',
-              rotated: t.riichi,
-              riichi: t.riichi,
-              dimmed: t.tsumogiri,
-              title: t.riichi ? '立直宣言牌' : t.tsumogiri ? '摸切' : '手切',
-            })).join('')
-          : '<span class="section-note">尚无舍牌</span>';
-        const meldsHtml = renderMeldGroupsHtml(s.melds || [], {size: 'xs', groupClass: 'live-river-meld-group'});
-        const kitasCount = Number.isInteger(s.kitas) ? s.kitas : 0;
-        const kitaHtml = kitasCount > 0
-          ? `<span class="live-river-kita-pill" title="拔北 ${kitasCount} 张">${renderTileHtml('Z4', {size: 'xs', title: '拔北'})}<span class="tabular-nums">拔北 ×${kitasCount}</span></span>`
-          : '';
-        const hasMeldsOrKita = Boolean(meldsHtml || kitaHtml);
-        return `
-          <div class="live-river-row ${s.isSelf ? 'is-self' : ''}">
-            <div class="live-river-who">
-              <strong>${escapeHtml(s.windLabel)}家${s.riichi ? ' <span class="seat-mini-tag is-riichi">立直</span>' : ''}</strong>
-              <span>${escapeHtml(s.posLabel || '')}</span>
+      const riversKey = tableSeats.map(s => (
+        `${s.windLabel}:${s.riichi ? 1 : 0}:${s.kitas || 0}:${(s.river || []).map(t => `${t.tile}${t.riichi ? 'r' : ''}${t.tsumogiri ? 't' : ''}`).join(',')}:${(s.melds || []).map(m => `${m.kind}-${(m.tiles || []).join('')}`).join(',')}`
+      )).join('|');
+      if (riversKey !== state.renderCache.riversKey) {
+        state.renderCache.riversKey = riversKey;
+        riversDrawer.innerHTML = tableSeats.map(s => {
+          const riverHtml = s.river?.length
+            ? s.river.map(t => renderTileHtml(t.tile, {
+                size: 'xs',
+                rotated: t.riichi,
+                riichi: t.riichi,
+                dimmed: t.tsumogiri,
+                title: t.riichi ? '立直宣言牌' : t.tsumogiri ? '摸切' : '手切',
+              })).join('')
+            : '<span class="section-note">尚无舍牌</span>';
+          const meldsHtml = renderMeldGroupsHtml(s.melds || [], {size: 'xs', groupClass: 'live-river-meld-group'});
+          const kitasCount = Number.isInteger(s.kitas) ? s.kitas : 0;
+          const kitaHtml = kitasCount > 0
+            ? `<span class="live-river-kita-pill" title="拔北 ${kitasCount} 张">${renderTileHtml('Z4', {size: 'xs', title: '拔北'})}<span class="tabular-nums">拔北 ×${kitasCount}</span></span>`
+            : '';
+          const hasMeldsOrKita = Boolean(meldsHtml || kitaHtml);
+          return `
+            <div class="live-river-row ${s.isSelf ? 'is-self' : ''}">
+              <div class="live-river-who">
+                <strong>${escapeHtml(s.windLabel)}家${s.riichi ? ' <span class="seat-mini-tag is-riichi">立直</span>' : ''}</strong>
+                <span>${escapeHtml(s.posLabel || '')}</span>
+              </div>
+              <div class="live-river-content">
+                <div class="live-river-tiles">${riverHtml}</div>
+                ${hasMeldsOrKita ? `
+                  <div class="live-river-melds">
+                    ${meldsHtml ? '<span class="live-river-meld-label">副露</span>' : ''}
+                    ${meldsHtml}
+                    ${kitaHtml}
+                  </div>
+                ` : ''}
+              </div>
             </div>
-            <div class="live-river-content">
-              <div class="live-river-tiles">${riverHtml}</div>
-              ${hasMeldsOrKita ? `
-                <div class="live-river-melds">
-                  ${meldsHtml ? '<span class="live-river-meld-label">副露</span>' : ''}
-                  ${meldsHtml}
-                  ${kitaHtml}
-                </div>
-              ` : ''}
-            </div>
-          </div>
-        `;
-      }).join('');
+          `;
+        }).join('');
+      }
     }
   }
 
-  // 2. Read-Only Hand + Static Chosen-Discard Marker + Hand Profile Tags + Self Melds
-  // Prefer the exact visibleHand from the engine's current decision/thinking snapshot when no newer pending draw occurred
+  // 2. Read-Only Hand + Static Chosen-Discard Marker (dirty-checked to avoid redundant <img> rebuilds)
   const hasNewerDraw = Boolean(
     effectiveLive.lastDraw?.tile && (
       effectiveLive.lastDraw.pending ||
@@ -1193,7 +1664,6 @@ function renderLiveBoard(live, running) {
     (handTiles.length % 3 === 2 && handTiles.length >= 2),
   );
 
-  // Mark the discard chosen by the character statically (no hover lift)
   let highlightIndex = -1;
   let highlightBadge = '';
   let highlightBadgeTone = 'accent';
@@ -1206,15 +1676,19 @@ function renderLiveBoard(live, running) {
     }
   }
 
-  $('#live-hand-tiles').innerHTML = handTiles.length
-    ? renderTileListHtml(handTiles, {
-        size: 'lg',
-        separateLast,
-        highlightIndex,
-        highlightBadge,
-        highlightBadgeTone,
-      })
-    : '<span class="section-note">等待识别手牌…</span>';
+  const handKey = `${handTiles.join(',')}|${separateLast ? 1 : 0}|${highlightIndex}|${highlightBadge}`;
+  if (handKey !== state.renderCache.handKey) {
+    state.renderCache.handKey = handKey;
+    $('#live-hand-tiles').innerHTML = handTiles.length
+      ? renderTileListHtml(handTiles, {
+          size: 'lg',
+          separateLast,
+          highlightIndex,
+          highlightBadge,
+          highlightBadgeTone,
+        })
+      : '<span class="section-note">等待识别手牌…</span>';
+  }
 
   const drawTileCode = thinking.active
     ? (thinking.drawnTile || (effectiveLive.lastDraw?.pending ? effectiveLive.lastDraw.tile : null))
@@ -1223,32 +1697,43 @@ function renderLiveBoard(live, running) {
     ? `摸 ${tileCodeToChinese(drawTileCode)}${effectiveLive.lastDraw?.score ? ` · 置信 ${effectiveLive.lastDraw.score}` : ''} · ${handTiles.length} 张`
     : `${handTiles.length} 张`;
 
-  // Hand profile yaku / dora tags
+  // Hand profile yaku / dora tags (dirty-checked)
   const profileTags = analysis?.handProfile?.yakuHints || [];
   const profileBox = $('#live-hand-profile-tags');
   if (profileBox) {
-    profileBox.innerHTML = profileTags.map(t => `<span class="badge badge-${t.tone || 'muted'}">${escapeHtml(t.label)}</span>`).join('');
+    const profileKey = profileTags.map(t => `${t.tone || 'muted'}:${t.label}`).join('|');
+    if (profileKey !== state.renderCache.profileKey) {
+      state.renderCache.profileKey = profileKey;
+      profileBox.innerHTML = profileTags.map(t => {
+        const tone = t.tone === 'accent' ? 'positive' : (t.tone || 'muted');
+        return `<span class="badge badge-${tone}">${escapeHtml(t.label)}</span>`;
+      }).join('');
+    }
   }
 
-  // Self melds inline (rotate ONLY ONE called tile per meld!)
+  // Self melds inline (dirty-checked)
   const selfSeat = tableSeats.find(s => s.isSelf);
   const selfMeldsBox = $('#live-self-melds');
   if (selfMeldsBox) {
     const melds = selfSeat?.melds || [];
     const kitas = selfSeat?.kitas || 0;
-    if (melds.length || kitas > 0) {
-      selfMeldsBox.hidden = false;
-      selfMeldsBox.innerHTML = [
-        renderMeldGroupsHtml(melds, {size: 'md', groupClass: 'self-meld-group'}),
-        ...(kitas > 0 ? [`<span class="badge badge-info">拔北 ×${kitas}</span>`] : []),
-      ].filter(Boolean).join('');
-    } else {
-      selfMeldsBox.hidden = true;
-      selfMeldsBox.innerHTML = '';
+    const selfMeldsKey = `${kitas}|${melds.map(m => `${m.kind}:${(m.tiles || []).join(',')}:${m.calledIndex ?? m.calledTile ?? ''}`).join(';')}`;
+    if (selfMeldsKey !== state.renderCache.selfMeldsKey) {
+      state.renderCache.selfMeldsKey = selfMeldsKey;
+      if (melds.length || kitas > 0) {
+        selfMeldsBox.hidden = false;
+        selfMeldsBox.innerHTML = [
+          renderMeldGroupsHtml(melds, {size: 'md', groupClass: 'self-meld-group'}),
+          ...(kitas > 0 ? [`<span class="badge badge-info">拔北 ×${kitas}</span>`] : []),
+        ].filter(Boolean).join('');
+      } else {
+        selfMeldsBox.hidden = true;
+        selfMeldsBox.innerHTML = '';
+      }
     }
   }
 
-  // 2b. Official Majsoul In-Game Action Buttons (Read-Only Observation)
+  // 2b. Official Majsoul In-Game Action Buttons (Read-Only Observation, dirty-checked)
   let offers = Array.isArray(effectiveLive.actionOffers) && effectiveLive.actionOffers.length
     ? effectiveLive.actionOffers
     : (!thinking.active && Array.isArray(analysis?.actionOffers) && analysis.actionOffers.length ? analysis.actionOffers : []);
@@ -1264,34 +1749,38 @@ function renderLiveBoard(live, running) {
     opRowEl.hidden = false;
     opRowEl.classList.toggle('is-idle', offers.length === 0);
   }
-  const offerTileEl = $('#live-op-offer-tile');
-  if (offerTileEl) {
-    const offerTile = thinking.offerTile || null;
-    offerTileEl.hidden = !offerTile;
-    if (offerTile) {
-      offerTileEl.innerHTML = `<span>对手切</span>${renderTileHtml(offerTile, {size: 'xs'})}`;
+  const offerTile = thinking.offerTile || null;
+  const offersKey = `${offerTile || ''}|${offers.map(o => `${o.code}:${o.selected ? 1 : 0}:${o.score ?? ''}:${o.winProbability ?? ''}`).join(';')}`;
+  if (offersKey !== state.renderCache.offersKey) {
+    state.renderCache.offersKey = offersKey;
+    const offerTileEl = $('#live-op-offer-tile');
+    if (offerTileEl) {
+      offerTileEl.hidden = !offerTile;
+      if (offerTile) {
+        offerTileEl.innerHTML = `<span>对手切</span>${renderTileHtml(offerTile, {size: 'xs'})}`;
+      }
+    }
+    if (offers.length) {
+      $('#live-buttons-pills').innerHTML = offers.map(o => {
+        const stateCls = o.selected ? 'is-selected' : (hasSelectedOffer ? 'is-unselected' : 'is-pending');
+        const scoreMeta = o.score != null
+          ? `<span class="ms-op-score tabular-nums">${o.score >= 0 ? '+' + o.score.toFixed(0) : o.score.toFixed(0)}${o.winProbability != null ? ` · ${o.winProbability.toFixed(0)}%` : ''}</span>`
+          : '';
+        return `
+          <div class="ms-op-item ${stateCls}" title="${escapeHtml(o.label)}（仅观察）">
+            ${o.selected ? '<span class="ms-op-chosen-tag">选定</span>' : ''}
+            ${o.subTag ? `<span class="ms-op-subtag">${escapeHtml(o.subTag)}</span>` : ''}
+            <img class="ms-op-img" src="${escapeHtml(o.asset)}" alt="${escapeHtml(o.label)}" draggable="false" />
+            ${scoreMeta}
+          </div>
+        `;
+      }).join('');
+    } else {
+      $('#live-buttons-pills').innerHTML = '<span class="ms-op-idle-note">当前仅常规切牌</span>';
     }
   }
-  if (offers.length) {
-    $('#live-buttons-pills').innerHTML = offers.map(o => {
-      const stateCls = o.selected ? 'is-selected' : (hasSelectedOffer ? 'is-unselected' : 'is-pending');
-      const scoreMeta = o.score != null
-        ? `<span class="ms-op-score tabular-nums">${o.score >= 0 ? '+' + o.score.toFixed(0) : o.score.toFixed(0)}${o.winProbability != null ? ` · ${o.winProbability.toFixed(0)}%` : ''}</span>`
-        : '';
-      return `
-        <div class="ms-op-item ${stateCls}" title="${escapeHtml(o.label)}（仅观察）">
-          ${o.selected ? '<span class="ms-op-chosen-tag">选定</span>' : ''}
-          ${o.subTag ? `<span class="ms-op-subtag">${escapeHtml(o.subTag)}</span>` : ''}
-          <img class="ms-op-img" src="${escapeHtml(o.asset)}" alt="${escapeHtml(o.label)}" draggable="false" />
-          ${scoreMeta}
-        </div>
-      `;
-    }).join('');
-  } else {
-    $('#live-buttons-pills').innerHTML = '<span class="ms-op-idle-note">当前仅常规切牌</span>';
-  }
 
-  // 3. Latest Decision Highlight Banner (Always fixed-height slot to prevent layout shift)
+  // 3. Latest Decision Highlight Banner + Fold Balance Meter + Deep Insights
   const dec = effectiveLive.decision;
   const showDecCard = Boolean(dec || (analysis && analysis.response));
   const decCardEl = $('#live-decision-card');
@@ -1299,6 +1788,7 @@ function renderLiveBoard(live, running) {
     decCardEl.hidden = false;
     decCardEl.classList.toggle('is-empty', !showDecCard);
   }
+  const foldMeterEl = $('#live-fold-meter');
   if (!showDecCard) {
     $('#live-decision-kicker').textContent = thinking.active ? '推演中' : '等待决断';
     $('#live-decision-action').textContent = '等待下一手决策…';
@@ -1306,6 +1796,7 @@ function renderLiveBoard(live, running) {
     $('#live-first-open-badge').hidden = true;
     $('#live-yakuman-badge').hidden = true;
     $('#live-decision-metrics').innerHTML = '';
+    if (foldMeterEl) foldMeterEl.hidden = true;
     const hiddenInsEl = $('#live-hidden-insights');
     if (hiddenInsEl) hiddenInsEl.hidden = true;
     $('#live-decision-timing').hidden = true;
@@ -1331,6 +1822,13 @@ function renderLiveBoard(live, running) {
       const cls = analysis.value < 0 ? 'val-neg' : 'val-pos';
       chips.push(`<span>估值 <strong class="${cls}">${analysis.value >= 0 ? '+' + analysis.value.toFixed(1) : analysis.value.toFixed(1)}</strong></span>`);
     }
+    const valDeltaNum = analysis?.offDelta != null
+      ? analysis.offDelta
+      : (dec?.offDelta != null ? Number.parseFloat(dec.offDelta) : NaN);
+    if (Number.isFinite(valDeltaNum)) {
+      const dCls = valDeltaNum < 0 ? 'val-neg' : 'val-pos';
+      chips.push(`<span>价值变化 <strong class="${dCls}">${valDeltaNum >= 0 ? '+' : ''}${valDeltaNum.toFixed(1)}</strong></span>`);
+    }
     const winPct = analysis?.pWin != null ? analysis.pWin : parsePercentNumber(dec?.winProb);
     const ronPct = analysis?.pRon != null ? analysis.pRon : parsePercentNumber(dec?.ronProb);
     if (winPct !== null) {
@@ -1347,6 +1845,22 @@ function renderLiveBoard(live, running) {
     }
     if (dec?.policyNote) chips.push(`<span class="badge badge-info">${escapeHtml(dec.policyNote)}</span>`);
     $('#live-decision-metrics').innerHTML = chips.join('');
+
+    // Fold probability attack/defense meter (v131 / v34 calibrated fold_probability)
+    if (foldMeterEl) {
+      const fp = analysis?.foldProbability;
+      if (fp != null && Number.isFinite(fp)) {
+        const clamped = Math.max(0, Math.min(100, fp));
+        foldMeterEl.hidden = false;
+        foldMeterEl.innerHTML = `
+          <span class="fold-balance-label" title="引擎 v131/v34 标定的弃和防守倾向概率">弃和倾向</span>
+          <span class="fold-bar-track"><span class="fold-bar-fill" style="width:${clamped.toFixed(0)}%"></span></span>
+          <span class="fold-balance-pct">${clamped.toFixed(0)}% · ${describeFoldTendency(clamped)}</span>
+        `;
+      } else {
+        foldMeterEl.hidden = true;
+      }
+    }
 
     // Hidden engine internal insights (never written to terminal/log!)
     const ins = analysis?.insights || null;
@@ -1374,76 +1888,88 @@ function renderLiveBoard(live, running) {
 
     const timingEl = $('#live-decision-timing');
     if (dec?.timing) {
+      const compactUnit = v => String(v ?? '').replace(/毫秒/g, 'ms').replace(/秒/g, 's');
       timingEl.hidden = false;
-      timingEl.textContent = `识别 ${dec.timing.recognition} · 决策 ${dec.timing.decision}${dec.timing.searchSummary ? `（${dec.timing.searchSummary}）` : ''} · 总计 ${dec.timing.total}`;
+      timingEl.textContent = `识 ${compactUnit(dec.timing.recognition)} · 决 ${compactUnit(dec.timing.decision)} · 总 ${compactUnit(dec.timing.total)}`;
+      timingEl.title = `识别 ${dec.timing.recognition} · 决策 ${dec.timing.decision}${dec.timing.searchSummary ? `（${dec.timing.searchSummary}）` : ''} · 总计 ${dec.timing.total}`;
     } else if (analysis?.search?.elapsedMs != null) {
       timingEl.hidden = false;
-      timingEl.textContent = `推演 ${analysis.search.elapsedMs}ms${analysis.search.nodes != null ? ` · ${analysis.search.nodes.toLocaleString('zh-CN')} 节点` : ''}`;
+      const nodesStr = analysis.search.nodes != null
+        ? (analysis.search.nodes >= 10000 ? `${(analysis.search.nodes / 1000).toFixed(1)}k` : analysis.search.nodes.toLocaleString('zh-CN'))
+        : null;
+      timingEl.textContent = `推演 ${analysis.search.elapsedMs}ms${nodesStr ? ` · ${nodesStr}节点` : ''}`;
+      timingEl.title = `推演 ${analysis.search.elapsedMs}ms${analysis.search.nodes != null ? ` · ${analysis.search.nodes.toLocaleString('zh-CN')} 节点` : ''}`;
     } else {
       timingEl.hidden = true;
     }
   }
 
-  // 4a. Candidate Action Evaluation Matrix (Top 5, larger tiles + hidden ukeire)
+  // 4a. Candidate Action Evaluation Matrix (Top 5, dirty-checked + hover tile echo)
   const ranked = analysis?.ranked || [];
   const candSummary = $('#live-cand-summary');
   const candList = $('#live-cand-list');
-  if (ranked.length) {
-    const topRows = ranked.slice(0, 5);
-    const scores = topRows.map(r => r.score).filter(v => typeof v === 'number');
-    const maxScore = scores.length ? Math.max(...scores) : 0;
-    const minScore = scores.length ? Math.min(...scores) : 0;
-    const span = Math.max(1, maxScore - minScore);
+  const candKey = ranked.length
+    ? `${analysis?.topGap ?? ''}|${ranked.slice(0, 5).map(r => `${r.response}:${r.score}:${r.isSelected ? 1 : 0}:${r.uke ?? ''}:${r.foldProbability ?? ''}`).join(';')}`
+    : `empty:${thinking.active ? 1 : 0}`;
+  if (candKey !== state.renderCache.candKey) {
+    state.renderCache.candKey = candKey;
+    if (ranked.length) {
+      const topRows = ranked.slice(0, 5);
+      const scores = topRows.map(r => r.score).filter(v => typeof v === 'number');
+      const maxScore = scores.length ? Math.max(...scores) : 0;
+      const minScore = scores.length ? Math.min(...scores) : 0;
+      const span = Math.max(1, maxScore - minScore);
 
-    candSummary.textContent = analysis?.topGap != null && analysis.topGap > 0
-      ? `${ranked.length} 候选 · 领先 +${analysis.topGap.toFixed(1)}`
-      : `${ranked.length} 候选`;
+      candSummary.textContent = analysis?.topGap != null && analysis.topGap > 0
+        ? `${ranked.length} 候选 · 领先 +${analysis.topGap.toFixed(1)}`
+        : `${ranked.length} 候选`;
 
-    candList.innerHTML = topRows.map(r => {
-      const barPct = typeof r.score === 'number'
-        ? (scores.length === 1 ? 100 : Math.max(10, Math.round(((r.score - minScore) / span) * 100)))
-        : 0;
-      const tileThumb = r.discardTile
-        ? renderTileHtml(r.discardTile, {size: 'sm'})
-        : (r.meldTiles?.length ? renderTileHtml(r.meldTiles[0], {size: 'sm'}) : '');
-      const deltaStr = r.isSelected
-        ? '<span class="cand-best-tag">最优</span>'
-        : (r.deltaFromBest != null ? `<span class="cand-delta">${r.deltaFromBest >= 0 ? '+' : ''}${r.deltaFromBest.toFixed(1)}</span>` : '');
-      const reasonBadges = (r.firstOpenReasons || []).slice(0, 2)
-        .map(x => `<span class="cand-reason-chip">${escapeHtml(x.label)}</span>`).join('');
-      const shTxt = formatShantenBadge(r.shanten);
-      return `
-        <div class="cand-row ${r.isSelected ? 'is-chosen' : ''}">
-          <span class="cand-rank tabular-nums">${r.rank}</span>
-          <div class="cand-act-col">
-            <div class="cand-act-head">
-              ${tileThumb}
-              <strong class="cand-act-name">${escapeHtml(r.label)}</strong>
-              ${r.routeTag ? `<span class="cand-route-tag">${escapeHtml(r.routeTag)}</span>` : ''}
-              ${reasonBadges}
+      candList.innerHTML = topRows.map(r => {
+        const barPct = typeof r.score === 'number'
+          ? (scores.length === 1 ? 100 : Math.max(10, Math.round(((r.score - minScore) / span) * 100)))
+          : 0;
+        const focusTile = r.discardTile || (r.meldTiles?.length ? r.meldTiles[0] : '');
+        const tileThumb = focusTile ? renderTileHtml(focusTile, {size: 'sm'}) : '';
+        const deltaStr = r.isSelected
+          ? '<span class="cand-best-tag">最优</span>'
+          : (r.deltaFromBest != null ? `<span class="cand-delta">${r.deltaFromBest >= 0 ? '+' : ''}${r.deltaFromBest.toFixed(1)}</span>` : '');
+        const reasonBadges = (r.firstOpenReasons || []).slice(0, 2)
+          .map(x => `<span class="cand-reason-chip">${escapeHtml(x.label)}</span>`).join('');
+        const shTxt = formatShantenBadge(r.shanten);
+        return `
+          <div class="cand-row ${r.isSelected ? 'is-chosen' : ''}" ${focusTile ? `data-hover-tile="${escapeHtml(focusTile)}"` : ''}>
+            <span class="cand-rank tabular-nums">${r.rank}</span>
+            <div class="cand-act-col">
+              <div class="cand-act-head">
+                ${tileThumb}
+                <strong class="cand-act-name">${escapeHtml(r.label)}</strong>
+                ${r.routeTag ? `<span class="cand-route-tag">${escapeHtml(r.routeTag)}</span>` : ''}
+                ${reasonBadges}
+              </div>
+              <div class="cand-bar-wrap">
+                <div class="cand-bar-track"><div class="cand-bar-fill" style="width:${barPct}%"></div></div>
+              </div>
             </div>
-            <div class="cand-bar-wrap">
-              <div class="cand-bar-track"><div class="cand-bar-fill" style="width:${barPct}%"></div></div>
+            <div class="cand-stats-col tabular-nums">
+              <div class="cand-score-line">
+                <strong class="cand-score-val">${r.score != null ? (r.score >= 0 ? '+' + r.score.toFixed(1) : r.score.toFixed(1)) : '—'}</strong>
+                ${deltaStr}
+              </div>
+              <div class="cand-sub-metrics">
+                ${r.winProbability != null ? `<span>和 ${r.winProbability.toFixed(1)}%</span>` : ''}
+                ${r.pRon != null ? `<span class="${r.pRon >= 3.5 ? 'val-neg' : ''}">铳 ${r.pRon.toFixed(2)}%</span>` : ''}
+                ${r.foldProbability != null && r.foldProbability >= 20 ? `<span>弃 ${r.foldProbability.toFixed(0)}%</span>` : ''}
+                ${r.uke != null ? `<span>进${r.uke}张</span>` : ''}
+                ${shTxt ? `<span>${shTxt}</span>` : ''}
+              </div>
             </div>
           </div>
-          <div class="cand-stats-col tabular-nums">
-            <div class="cand-score-line">
-              <strong class="cand-score-val">${r.score != null ? (r.score >= 0 ? '+' + r.score.toFixed(1) : r.score.toFixed(1)) : '—'}</strong>
-              ${deltaStr}
-            </div>
-            <div class="cand-sub-metrics">
-              ${r.winProbability != null ? `<span>和 ${r.winProbability.toFixed(1)}%</span>` : ''}
-              ${r.pRon != null ? `<span class="${r.pRon >= 3.5 ? 'val-neg' : ''}">铳 ${r.pRon.toFixed(2)}%</span>` : ''}
-              ${r.uke != null ? `<span>进${r.uke}张</span>` : ''}
-              ${shTxt ? `<span>${shTxt}</span>` : ''}
-            </div>
-          </div>
-        </div>
-      `;
-    }).join('');
-  } else {
-    candSummary.textContent = thinking.active ? '推演中…' : '等待数据';
-    candList.innerHTML = `<div class="mind-empty">${thinking.active ? '引擎正在展开多巡树搜索，评估全部合法候选动作…' : '等待下一手引擎推送候选排行'}</div>`;
+        `;
+      }).join('');
+    } else {
+      candSummary.textContent = thinking.active ? '推演中…' : '等待数据';
+      candList.innerHTML = `<div class="mind-empty">${thinking.active ? '引擎正在展开多巡树搜索，评估全部合法候选动作…' : '等待下一手引擎推送候选排行'}</div>`;
+    }
   }
 
   // 4b. Companion Right-Side Tenpai & Goal HUD (Replaces redundant Route Comparison!)
@@ -1459,92 +1985,97 @@ function renderLiveBoard(live, running) {
   const goalProbsEl = $('#live-goal-probs');
   const waitsListEl = $('#live-waits-list');
 
-  if (waits.length) {
-    if (goalIconEl) goalIconEl.hidden = false;
-    if (goalTitleEl) goalTitleEl.textContent = '听牌待牌';
-    const hasRemCount = waits.some(w => Number.isInteger(w.remaining));
-    const totalRem = waits.reduce((acc, w) => acc + (Number.isInteger(w.remaining) ? w.remaining : 0), 0);
-    if (waitsCountEl) waitsCountEl.textContent = hasRemCount ? `${waits.length}种 · 余${totalRem}张` : `${waits.length}种待牌`;
+  const waitsKey = waits.length
+    ? `W|${analysis?.turnWinProb ?? ''}|${analysis?.pWin ?? ''}|${waits.map(w => `${w.tile || w.label}:${w.remaining ?? ''}:${w.furiten ? 1 : 0}:${w.detail || ''}`).join(';')}`
+    : `N|${shLabel || ''}|${analysis?.pWin ?? ''}|${analysis?.insights?.selectedUke ?? ''}|${analysis?.policy ?? ''}|${(analysis?.yakumanNames || []).join(',')}|${shantenNum ?? ''}`;
 
-    if (goalProbsEl) {
-      const probTags = [];
-      if (analysis?.turnWinProb != null) {
-        probTags.push(`<span class="goal-prob-pill is-turn">当巡和 <strong>${analysis.turnWinProb.toFixed(1)}%</strong></span>`);
+  if (waitsKey !== state.renderCache.waitsKey) {
+    state.renderCache.waitsKey = waitsKey;
+    if (waits.length) {
+      if (goalIconEl) goalIconEl.hidden = false;
+      if (goalTitleEl) goalTitleEl.textContent = '听牌待牌';
+      const hasRemCount = waits.some(w => Number.isInteger(w.remaining));
+      const totalRem = waits.reduce((acc, w) => acc + (Number.isInteger(w.remaining) ? w.remaining : 0), 0);
+      if (waitsCountEl) waitsCountEl.textContent = hasRemCount ? `${waits.length}种 · 余${totalRem}张` : `${waits.length}种待牌`;
+
+      if (goalProbsEl) {
+        const probTags = [];
+        if (analysis?.turnWinProb != null) {
+          probTags.push(`<span class="goal-prob-pill is-turn">当巡和 <strong>${analysis.turnWinProb.toFixed(1)}%</strong></span>`);
+        }
+        if (analysis?.pWin != null) {
+          probTags.push(`<span class="goal-prob-pill is-total">全局和 <strong>${analysis.pWin.toFixed(1)}%</strong></span>`);
+        }
+        goalProbsEl.innerHTML = probTags.join('');
       }
-      if (analysis?.pWin != null) {
-        probTags.push(`<span class="goal-prob-pill is-total">全局和 <strong>${analysis.pWin.toFixed(1)}%</strong></span>`);
-      }
-      goalProbsEl.innerHTML = probTags.join('');
-    }
-    if (waitsListEl) {
-      waitsListEl.innerHTML = waits.map(w => {
-        const hasRem = Number.isInteger(w.remaining);
-        const displayDetail = hasRem
-          ? String(w.detail || '').replace(/(?:^|；)剩余\d+张(?=；|$)/g, '').replace(/^；+|；+$/g, '').trim()
-          : (w.detail || '');
-        return `
-          <div class="wait-chip ${w.furiten ? 'is-furiten' : ''} ${w.remaining === 0 ? 'is-empty' : ''}">
-            ${w.tile ? renderTileHtml(w.tile, {size: 'md'}) : ''}
-            <div class="wait-chip-meta">
-              <div class="wait-chip-title">
-                <strong>${escapeHtml(w.label)}</strong>
-                ${hasRem ? `<span class="wait-rem-pill tabular-nums ${w.remaining === 0 ? 'is-zero' : ''}">余${w.remaining}</span>` : ''}
-                ${w.furiten ? `<img class="ms-furiten-icon" src="/assets/majsoul-ui/pic_zhengting.png" alt="${escapeHtml(w.furitenText || '振听')}" title="${escapeHtml(w.furitenText || '振听')}" />` : ''}
+      if (waitsListEl) {
+        waitsListEl.innerHTML = waits.map(w => {
+          const hasRem = Number.isInteger(w.remaining);
+          const displayDetail = hasRem
+            ? String(w.detail || '').replace(/(?:^|；)剩余\d+张(?=；|$)/g, '').replace(/^；+|；+$/g, '').trim()
+            : (w.detail || '');
+          return `
+            <div class="wait-chip ${w.furiten ? 'is-furiten' : ''} ${w.remaining === 0 ? 'is-empty' : ''}" ${w.tile ? `data-hover-tile="${escapeHtml(w.tile)}"` : ''}>
+              ${w.tile ? renderTileHtml(w.tile, {size: 'md'}) : ''}
+              <div class="wait-chip-meta">
+                <div class="wait-chip-title">
+                  <strong>${escapeHtml(w.label)}</strong>
+                  ${hasRem ? `<span class="wait-rem-pill tabular-nums ${w.remaining === 0 ? 'is-zero' : ''}">余${w.remaining}</span>` : ''}
+                  ${w.furiten ? `<img class="ms-furiten-icon" src="/assets/majsoul-ui/pic_zhengting.png" alt="${escapeHtml(w.furitenText || '振听')}" title="${escapeHtml(w.furitenText || '振听')}" />` : ''}
+                </div>
+                ${displayDetail ? `<span class="wait-chip-detail">${escapeHtml(displayDetail)}</span>` : ''}
               </div>
-              ${displayDetail ? `<span class="wait-chip-detail">${escapeHtml(displayDetail)}</span>` : ''}
             </div>
-          </div>
-        `;
-      }).join('');
-    }
-  } else {
-    if (goalIconEl) goalIconEl.hidden = true;
-    if (goalTitleEl) goalTitleEl.textContent = '当前目标';
-    if (waitsCountEl) waitsCountEl.textContent = shLabel || '手牌构筑中';
-    if (goalProbsEl) {
-      const probTags = [];
-      if (analysis?.pWin != null) probTags.push(`<span class="goal-prob-pill is-total">和牌估 <strong>${analysis.pWin.toFixed(1)}%</strong></span>`);
-      if (analysis?.insights?.selectedUke != null) probTags.push(`<span class="goal-prob-pill is-turn">进张 <strong>${analysis.insights.selectedUke}张</strong></span>`);
-      goalProbsEl.innerHTML = probTags.join('');
-    }
-    if (waitsListEl) {
-      const targetHint = analysis?.yakumanNames?.length
-        ? `冲刺役满：${analysis.yakumanNames.join(' · ')}`
-        : analysis?.policy === 'defense'
-          ? '当前优先安全兜牌，规避对手高打点放铳'
-          : analysis?.policy === 'nagashi'
-            ? '维持幺九牌河，冲击流局满贯'
-            : shantenNum === 1
-              ? '一向听冲刺中，等待有效进张立刻进听'
-              : '稳步整理面子与搭子，兼顾打点与速度';
-      waitsListEl.innerHTML = `<div class="goal-nontenpai-note">${escapeHtml(targetHint)}</div>`;
+          `;
+        }).join('');
+      }
+    } else {
+      if (goalIconEl) goalIconEl.hidden = true;
+      if (goalTitleEl) goalTitleEl.textContent = '当前目标';
+      if (waitsCountEl) waitsCountEl.textContent = shLabel || '手牌构筑中';
+      if (goalProbsEl) {
+        const probTags = [];
+        if (analysis?.pWin != null) probTags.push(`<span class="goal-prob-pill is-total">和牌估 <strong>${analysis.pWin.toFixed(1)}%</strong></span>`);
+        if (analysis?.insights?.selectedUke != null) probTags.push(`<span class="goal-prob-pill is-turn">进张 <strong>${analysis.insights.selectedUke}张</strong></span>`);
+        goalProbsEl.innerHTML = probTags.join('');
+      }
+      if (waitsListEl) {
+        const targetHint = analysis?.yakumanNames?.length
+          ? `冲刺役满：${analysis.yakumanNames.join(' · ')}`
+          : analysis?.policy === 'defense'
+            ? '当前优先安全兜牌，规避对手高打点放铳'
+            : analysis?.policy === 'nagashi'
+              ? '维持幺九牌河，冲击流局满贯'
+              : shantenNum === 1
+                ? '一向听冲刺中，等待有效进张立刻进听'
+                : '稳步整理面子与搭子，兼顾打点与速度';
+        waitsListEl.innerHTML = `<div class="goal-nontenpai-note">${escapeHtml(targetHint)}</div>`;
+      }
     }
   }
 
-  // 5. Two Independent Charts: Valuation Curve (left) + Win Probability Curve (right)
+  // 5. Per-Decision Dual Trajectory Line Chart (Dirty-checked + Dual/Prob Mode Switch)
   const history = effectiveLive.decisionHistory || [];
   const headlineEl = $('#live-val-headline');
   if (headlineEl) {
-    const lastValRow = [...history].reverse().find(h => typeof h.value === 'number' || typeof h.off === 'number');
-    const lastVal = lastValRow ? (typeof lastValRow.value === 'number' ? lastValRow.value : lastValRow.off) : null;
-    if (typeof lastVal === 'number') {
-      const cls = lastVal < 0 ? 'val-neg' : 'val-pos';
-      headlineEl.innerHTML = `<strong class="${cls}">${lastVal >= 0 ? '+' : ''}${Math.round(lastVal).toLocaleString('zh-CN')}</strong>`;
+    const lastH = history.at(-1);
+    const prevH = history.length >= 2 ? history.at(-2) : null;
+    if (lastH && typeof lastH.value === 'number') {
+      const diff = prevH && typeof prevH.value === 'number' ? Number((lastH.value - prevH.value).toFixed(1)) : lastH.offDelta;
+      const diffHtml = typeof diff === 'number'
+        ? `<span class="${diff >= 0 ? 'val-pos' : 'val-neg'}">${diff >= 0 ? '▲ +' : '▼ '}${diff.toFixed(1)}</span>`
+        : '';
+      headlineEl.innerHTML = `最新 <strong>${lastH.value >= 0 ? '+' + lastH.value.toFixed(1) : lastH.value.toFixed(1)}</strong> ${diffHtml}`;
     } else {
-      headlineEl.textContent = '—';
+      headlineEl.textContent = '';
     }
   }
-  const winHeadlineEl = $('#live-win-headline');
-  if (winHeadlineEl) {
-    const lastWinRow = [...history].reverse().find(h => typeof h.pWin === 'number');
-    if (lastWinRow && typeof lastWinRow.pWin === 'number') {
-      winHeadlineEl.innerHTML = `<strong class="val-win">${lastWinRow.pWin.toFixed(1)}%</strong>`;
-    } else {
-      winHeadlineEl.textContent = '—';
-    }
+  const lastStepH = history.at(-1);
+  const chartKey = `${state.liveChartMode}|${state.theme}|${history.length}|${lastStepH?.step ?? 0}|${lastStepH?.value ?? ''}|${lastStepH?.pWin ?? ''}|${lastStepH?.pRon ?? ''}`;
+  if (chartKey !== state.renderCache.chartKey) {
+    state.renderCache.chartKey = chartKey;
+    renderLiveValueChart($('#live-val-chart'), history, {mode: state.liveChartMode});
   }
-  renderLiveValueChart($('#live-val-chart'), history, {mode: 'value'});
-  renderLiveWinChart($('#live-win-chart'), history);
 
   // 6. Right Full-Body Companion Thinking Theatre
   const theatre = $('#live-companion-theatre');
@@ -1576,12 +2107,23 @@ function renderLiveBoard(live, running) {
     const sr = analysis?.search;
     if (sr && (sr.nodes != null || sr.decisionSeconds != null || sr.budgetId)) {
       const parts = [];
-      if (sr.nodes != null) parts.push(`${sr.nodes.toLocaleString('zh-CN')} 节点`);
-      if (sr.decisionSeconds != null) parts.push(`${sr.decisionSeconds}s`);
-      if (sr.progressLayer?.target) parts.push(`深度 ${sr.progressLayer.completed}/${sr.progressLayer.target}`);
-      if (sr.budgetId) parts.push(sr.budgetId);
+      const fullParts = [];
+      if (sr.nodes != null) {
+        parts.push(sr.nodes >= 10000 ? `${(sr.nodes / 1000).toFixed(1)}k节点` : `${sr.nodes}节点`);
+        fullParts.push(`${sr.nodes.toLocaleString('zh-CN')} 节点`);
+      }
+      if (sr.decisionSeconds != null) {
+        parts.push(`${sr.decisionSeconds}s`);
+        fullParts.push(`${sr.decisionSeconds}s`);
+      }
+      if (sr.progressLayer?.target) {
+        parts.push(`${sr.progressLayer.completed}/${sr.progressLayer.target}`);
+        fullParts.push(`深度 ${sr.progressLayer.completed}/${sr.progressLayer.target}`);
+      }
+      if (sr.budgetId) fullParts.push(`档位 ${sr.budgetId}`);
       computeEl.hidden = false;
       computeEl.textContent = parts.join(' · ');
+      computeEl.title = fullParts.join(' · ');
     } else {
       computeEl.hidden = true;
     }
@@ -1622,21 +2164,60 @@ function scrollLogToBottom() {
   });
 }
 
-function appendLogRow(row) {
-  state.logs.push(row);
-  if (state.logs.length > 2500) state.logs.splice(0, state.logs.length - 2500);
-  $('#log-count-badge').textContent = `${state.logs.length} 行`;
+function isLogDrawerCollapsed() {
+  return Boolean($('#log-card')?.classList.contains('is-collapsed'));
+}
 
-  if (!matchesLogFilter(row)) return;
-  $('#log-empty').hidden = true;
+function flushPendingLogBatch() {
+  state.logFlushRaf = null;
+  if (!state.pendingLogBatch.length) return;
+  const batch = state.pendingLogBatch;
+  state.pendingLogBatch = [];
+  if (isLogDrawerCollapsed()) {
+    state.logsDirtyWhileCollapsed = true;
+    return;
+  }
   const linesEl = $('#log-lines');
-  linesEl.appendChild(createLogRowElement(row));
+  if (!linesEl) return;
+  const frag = document.createDocumentFragment();
+  let added = 0;
+  for (const row of batch) {
+    if (!matchesLogFilter(row)) continue;
+    frag.appendChild(createLogRowElement(row));
+    added++;
+  }
+  if (!added) return;
+  $('#log-empty').hidden = true;
+  linesEl.appendChild(frag);
   while (linesEl.childElementCount > 1200) linesEl.removeChild(linesEl.firstElementChild);
   if (state.autoScroll) scrollLogToBottom();
 }
 
+function appendLogRow(row) {
+  state.logs.push(row);
+  if (state.logs.length > 2500) state.logs.splice(0, state.logs.length - 2500);
+  const badge = $('#log-count-badge');
+  if (badge) badge.textContent = `${state.logs.length} 行`;
+
+  if (isLogDrawerCollapsed()) {
+    state.logsDirtyWhileCollapsed = true;
+    return;
+  }
+  state.pendingLogBatch.push(row);
+  if (!state.logFlushRaf) {
+    state.logFlushRaf = requestAnimationFrame(flushPendingLogBatch);
+  }
+}
+
 function rerenderLogs() {
+  state.logsDirtyWhileCollapsed = false;
+  state.pendingLogBatch = [];
+  if (state.logFlushRaf) {
+    cancelAnimationFrame(state.logFlushRaf);
+    state.logFlushRaf = null;
+  }
   const linesEl = $('#log-lines');
+  if (!linesEl) return;
   linesEl.innerHTML = '';
   const visible = state.logs.filter(matchesLogFilter).slice(-1200);
   $('#log-count-badge').textContent = `${state.logs.length} 行`;
@@ -1673,11 +2254,16 @@ function connectEvents() {
     const data = JSON.parse(e.data);
     renderSnapshot(data.snapshot);
     state.logs = Array.isArray(data.logs) ? data.logs : [];
-    rerenderLogs();
+    $('#log-count-badge').textContent = `${state.logs.length} 行`;
+    if (isLogDrawerCollapsed()) {
+      state.logsDirtyWhileCollapsed = true;
+    } else {
+      rerenderLogs();
+    }
   });
 
   eventSource.addEventListener('state', e => {
-    renderSnapshot(JSON.parse(e.data));
+    scheduleRenderSnapshot(JSON.parse(e.data));
   });
 
   eventSource.addEventListener('log', e => {
@@ -1704,9 +2290,13 @@ async function startController() {
   try {
     const payload = {
       players: state.launch.players,
+      scheduledWinds: state.launch.scheduledWinds === 2 ? 2 : 1,
       room: state.launch.room,
       fastStart: state.launch.fastStart,
       shortOnly: state.launch.shortOnly,
+      singleMatch: state.launch.singleMatch,
+      saveAllScreenshots: state.launch.saveAllScreenshots,
+      naku: state.launch.naku !== false,
       ...(state.launch.windowId ? {windowId: state.launch.windowId} : {}),
     };
     const snap = await apiJson('/api/control/start', {
@@ -1714,6 +2304,7 @@ async function startController() {
       body: JSON.stringify(payload),
     });
     state.demoActive = false;
+    state.demoLive = null;
     renderSnapshot(snap);
     soundFx.softChime();
     showToast('已启动听风执牌');
@@ -1725,13 +2316,14 @@ async function startController() {
 }
 
 async function stopController(force = false) {
+  const escalateForce = Boolean(force || state.snapshot?.stopping);
   try {
     const snap = await apiJson('/api/control/stop', {
       method: 'POST',
-      body: JSON.stringify({force}),
+      body: JSON.stringify({force: escalateForce}),
     });
     renderSnapshot(snap);
-    showToast(force ? '已发送强制终止指令' : '已发送优雅停止信号', force ? 'warn' : 'info');
+    showToast(escalateForce ? '已发送强制终止指令' : '已发送优雅停止信号（若未响应可再次点击强制终止）', escalateForce ? 'warn' : 'info');
   } catch (err) {
     showToast(`停止失败：${err.message}`, 'error');
   }
@@ -1807,7 +2399,7 @@ function renderStatsView(data) {
 
   const streakBadges = [];
   if (st.currentFirstStreak >= 2) streakBadges.push(`<span class="badge badge-gold">🔥 ${st.currentFirstStreak} 连一位</span>`);
-  if (!isSanma && st.currentTop2Streak >= 2) streakBadges.push(`<span class="badge badge-accent">⚡ ${st.currentTop2Streak} 连前二</span>`);
+  if (!isSanma && st.currentTop2Streak >= 2) streakBadges.push(`<span class="badge badge-positive">⚡ ${st.currentTop2Streak} 连前二</span>`);
   if (st.currentAvoidLastStreak >= 3) streakBadges.push(`<span class="badge badge-info">🛡 避末 ${st.currentAvoidLastStreak} 连</span>`);
   if (st.maxFirstStreak >= 2) streakBadges.push(`<span class="badge badge-muted">最长连一位 ${st.maxFirstStreak}</span>`);
   if (!isSanma && st.maxTop2Streak >= 2) streakBadges.push(`<span class="badge badge-muted">最长连前二 ${st.maxTop2Streak}</span>`);
@@ -1869,7 +2461,7 @@ function renderStatsView(data) {
   tbody.innerHTML = items.map((m, idx) => {
     const ptStr = m.pt == null ? '未识别' : (m.pt >= 0 ? `+${m.pt}` : `${m.pt}`);
     const ptCls = m.pt == null ? '' : m.pt >= 0 ? 'val-pos' : 'val-neg';
-    const rankCls = m.rank === 1 ? 'badge-accent' : m.rank === m.players ? 'badge-danger' : 'badge-muted';
+    const rankCls = m.rank === 1 ? 'badge-positive' : m.rank === m.players ? 'badge-danger' : 'badge-muted';
     return `
       <tr>
         <td class="mono">${escapeHtml(m.timeDisplay)}</td>
@@ -2139,6 +2731,72 @@ async function selectReplayRun(run, sessionName = null) {
   }
 }
 
+function renderOpponentBeliefsHtml(beliefs = [], {title = '主动推测', compact = false} = {}) {
+  if (!Array.isArray(beliefs) || !beliefs.length) return '';
+  const fmtPts = val => (val != null && val > 0 ? `${(val / 1000).toFixed(1)}k` : '—');
+  const cards = beliefs.map(b => {
+    const toneCls = b.statusTone === 'danger' ? 'is-danger' : b.statusTone === 'caution' ? 'is-caution' : b.statusTone === 'safe' ? 'is-safe' : 'is-neutral';
+    const tendenciesHtml = Array.isArray(b.tendencies) && b.tendencies.length
+      ? `<div class="belief-tendencies">${b.tendencies.map(t => `<span class="belief-tendency-tag is-${escapeHtml(t.kind || 'flush')}">${escapeHtml(t.label)}</span>`).join('')}</div>`
+      : '';
+    const waitsHtml = Array.isArray(b.topWaits) && b.topWaits.length
+      ? `<div class="belief-row">
+           <span class="belief-row-label">危险待牌</span>
+           <div class="belief-tiles">
+             ${b.topWaits.slice(0, 5).map(w => `
+               <span class="belief-tile-chip is-wait" data-hover-tile="${escapeHtml(w.tile)}" title="${escapeHtml(w.label)}：条件待牌率 ${w.prob.toFixed(1)}%${w.value ? ` · 估点 ${w.value.toLocaleString('zh-CN')}` : ''}">
+                 ${renderTileHtml(w.tile, {size: 'xs'})}
+                 <span class="belief-tile-meta tabular-nums">${Math.round(w.prob)}%${w.value ? `<em>${fmtPts(w.value)}</em>` : ''}</span>
+               </span>
+             `).join('')}
+           </div>
+         </div>`
+      : '';
+    const pairsHtml = Array.isArray(b.topPairs) && b.topPairs.length
+      ? `<div class="belief-row">
+           <span class="belief-row-label">疑似暗对</span>
+           <div class="belief-tiles">
+             ${b.topPairs.slice(0, 4).map(p => `
+               <span class="belief-tile-chip is-pair" data-hover-tile="${escapeHtml(p.tile)}" title="疑似暗手对子/刻子 ${escapeHtml(p.label)}：${p.prob.toFixed(1)}%">
+                 ${renderTileHtml(p.tile, {size: 'xs'})}
+                 <span class="belief-tile-meta tabular-nums">${Math.round(p.prob)}%</span>
+               </span>
+             `).join('')}
+           </div>
+         </div>`
+      : '';
+    return `
+      <div class="belief-card ${toneCls}">
+        <div class="belief-card-head">
+          <div class="belief-seat-title">
+            <span class="belief-pos">${escapeHtml(b.posLabel || '对手')}·${escapeHtml(b.windLabel || '')}</span>
+            <span class="belief-status-badge ${toneCls}">${escapeHtml(b.statusLabel || '正常推进')}</span>
+          </div>
+          <div class="belief-metrics tabular-nums">
+            <span class="belief-metric">听 <strong>${b.pTenpai.toFixed(0)}%</strong></span>
+            <span class="belief-metric">荣 <strong>${b.pRoncap.toFixed(0)}%</strong></span>
+            <span class="belief-metric">弃 <strong>${b.pFold.toFixed(0)}%</strong></span>
+            <span class="belief-metric">均 <strong>${fmtPts(b.meanRonValue)}</strong></span>
+          </div>
+        </div>
+        ${tendenciesHtml}
+        ${waitsHtml}
+        ${pairsHtml}
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="belief-section ${compact ? 'is-compact' : ''}">
+      <div class="belief-section-head">
+        <span class="belief-section-title">${escapeHtml(title)}</span>
+        <span class="belief-section-sub">SOHTI-Prod · ${beliefs.length} 家</span>
+      </div>
+      <div class="belief-grid" data-count="${beliefs.length}">${cards}</div>
+    </div>
+  `;
+}
+
 function renderReconstructedTableHtml(d) {
   const table = d.table;
   if (!table || !Array.isArray(table.seats) || !table.seats.length) return '';
@@ -2220,7 +2878,9 @@ function renderReplayTurningPoints(decisions = []) {
       points.push({idx: i, label: `#${d.index} 立直`, cls: 'is-riichi'});
       usedIdx.add(i);
     } else if ((d.firstOpenReasons || []).length > 0 && !usedIdx.has(i)) {
-      points.push({idx: i, label: `#${d.index} 破门清 · ${d.firstOpenReasons[0].label}`, cls: 'is-call'});
+      const firstReason = d.firstOpenReasons[0];
+      const reasonText = typeof firstReason === 'string' ? firstReason : (firstReason?.label || firstReason?.code || '副露');
+      points.push({idx: i, label: `#${d.index} 破门清 · ${reasonText}`, cls: 'is-call'});
       usedIdx.add(i);
     }
     if (typeof d.metrics?.pWin === 'number' && d.metrics.pWin > bestWinVal) {
@@ -2303,8 +2963,11 @@ function renderReplaySteps() {
 
   const d = decisions[state.replayStepIdx] || decisions[0];
   const windNames = ['东', '南', '西', '北'];
+  const reasonLabelOf = r => (typeof r === 'string' ? r : (r?.label || r?.code || ''));
+  const visibleHand = Array.isArray(d.visibleHand) ? d.visibleHand : (Array.isArray(d.hand) ? d.hand : []);
+  const telemetry = d.telemetry || {};
   const reasonsHtml = (d.firstOpenReasons || []).length
-    ? d.firstOpenReasons.map(r => `<span class="seal-tag is-jade">${escapeHtml(r.label)}</span>`).join(' ')
+    ? d.firstOpenReasons.map(r => reasonLabelOf(r)).filter(Boolean).map(lbl => `<span class="seal-tag is-jade">${escapeHtml(lbl)}</span>`).join(' ')
     : '';
 
   const respParts = String(d.response || '').trim().split(/\s+/);
@@ -2312,8 +2975,8 @@ function renderReplaySteps() {
     : ((respParts[0] === 'CHI' || respParts[0] === 'PENG') && respParts.length >= 5) ? respParts[4]
       : null;
   let highlightIdx = -1;
-  if (chosenDiscard && Array.isArray(d.visibleHand)) {
-    highlightIdx = d.visibleHand.lastIndexOf(chosenDiscard);
+  if (chosenDiscard && visibleHand.length) {
+    highlightIdx = visibleHand.lastIndexOf(chosenDiscard);
   }
 
   const normalizedResp = String(d.response || '').trim();
@@ -2346,7 +3009,7 @@ function renderReplaySteps() {
             <td class="num">${r.winProbability != null ? r.winProbability.toFixed(2) + '%' : '—'}</td>
             <td class="num">${r.pRon != null ? r.pRon.toFixed(2) + '%' : '—'}</td>
             <td class="num">${r.shanten != null ? r.shanten : '—'}</td>
-            <td>${(r.firstOpenReasons || []).map(x => `<span class="badge badge-accent">${escapeHtml(x.label)}</span>`).join(' ') || '—'}</td>
+            <td>${(r.firstOpenReasons || []).map(x => reasonLabelOf(x)).filter(Boolean).map(lbl => `<span class="badge badge-positive">${escapeHtml(lbl)}</span>`).join(' ') || '—'}</td>
           </tr>
         `;
       }).join('')
@@ -2360,8 +3023,8 @@ function renderReplaySteps() {
           <span>场风 <strong>${windNames[d.wind] ?? '—'}</strong> · 自风 <strong>${windNames[d.seat] ?? '—'}</strong></span>
           <span>执行 <strong>${escapeHtml(formatActionResponse(d.response))}</strong></span>
           ${reasonsHtml}
-          <span>耗时 <strong>${d.telemetry.elapsedMs != null ? d.telemetry.elapsedMs + ' ms' : '—'}</strong></span>
-          <span>节点 <strong>${d.telemetry.nodes != null ? d.telemetry.nodes.toLocaleString('zh-CN') : '—'}</strong></span>
+          <span>耗时 <strong>${telemetry.elapsedMs != null ? telemetry.elapsedMs + ' ms' : '—'}</strong></span>
+          <span>节点 <strong>${telemetry.nodes != null ? telemetry.nodes.toLocaleString('zh-CN') : '—'}</strong></span>
         </div>
         <div class="replay-playback-btns">
           <button type="button" class="btn btn-xs ${state.replayPlaying ? 'btn-amber-soft' : 'btn-accent-soft'}" id="replay-play-btn">${state.replayPlaying ? '暂停' : '自动播放'}</button>
@@ -2372,10 +3035,11 @@ function renderReplaySteps() {
       </div>
 
       ${renderReconstructedTableHtml(d)}
+      ${renderOpponentBeliefsHtml(d.opponentBeliefs, {title: '主动推测快照'})}
 
       <div class="replay-block">
-        <span class="section-label">可见手牌（${d.visibleHand.length} 张${highlightIdx >= 0 ? ' · 已标注所选切牌' : ''}）</span>
-        <div class="tile-row hand-row">${d.visibleHand.length ? renderTileListHtml(d.visibleHand, {size: 'md', separateLast: d.visibleHand.length % 3 === 2, highlightIndex: highlightIdx, highlightBadge: highlightIdx >= 0 ? '选定' : ''}) : '<span class="section-note">未记录</span>'}</div>
+        <span class="section-label">可见手牌（${visibleHand.length} 张${highlightIdx >= 0 ? ' · 已标注所选切牌' : ''}）</span>
+        <div class="tile-row hand-row">${visibleHand.length ? renderTileListHtml(visibleHand, {size: 'md', separateLast: visibleHand.length % 3 === 2, highlightIndex: highlightIdx, highlightBadge: highlightIdx >= 0 ? '选定' : ''}) : '<span class="section-note">未记录</span>'}</div>
       </div>
 
       <div class="table-scroll">
@@ -2656,14 +3320,19 @@ function renderSystemDiagnostics(data) {
       : wp.hint)
     : '尚未探测';
 
+  const uiSrv = data.uiServer || null;
+  const uiSrvSummary = uiSrv
+    ? `RSS ${uiSrv.rssMB} MB · Heap ${uiSrv.heapUsedMB} MB · ${uiSrv.sseClients} 实时连接 · 运行 ${formatUptimeDuration(uiSrv.uptimeSec * 1000)}`
+    : null;
+
   $('#sys-runtime-diag').innerHTML = `
     <div class="diag-row">
       <span>雀魂窗口探测</span>
-      <span class="badge ${wp ? (wp.count === 1 ? 'badge-accent' : wp.count > 1 ? 'badge-warning' : 'badge-muted') : 'badge-muted'}">${escapeHtml(wpSummary)}</span>
+      <span class="badge ${wp ? (wp.count === 1 ? 'badge-positive' : wp.count > 1 ? 'badge-warning' : 'badge-muted') : 'badge-muted'}">${escapeHtml(wpSummary)}</span>
     </div>
     <div class="diag-row">
       <span>三麻拔北区域标定 (layout.json)</span>
-      <span class="badge ${sl.verified && sl.kitaComplete ? 'badge-accent' : 'badge-danger'}">${sl.verified && sl.kitaComplete ? '已标定完整' : '标定缺失'}</span>
+      <span class="badge ${sl.verified && sl.kitaComplete ? 'badge-positive' : 'badge-danger'}">${sl.verified && sl.kitaComplete ? '已标定完整' : '标定缺失'}</span>
     </div>
     <div class="diag-row">
       <span>四麻运行锁 (resident.lock)</span>
@@ -2673,6 +3342,12 @@ function renderSystemDiagnostics(data) {
       <span>三麻运行锁 (resident.lock)</span>
       <span class="badge ${slk.alive ? 'badge-warning' : 'badge-muted'}">${slk.alive ? `活跃 PID ${slk.pid}` : '空闲'}</span>
     </div>
+    ${uiSrvSummary ? `
+      <div class="diag-row">
+        <span>WebUI 服务进程资源</span>
+        <span class="badge badge-info tabular-nums">${escapeHtml(uiSrvSummary)}</span>
+      </div>
+    ` : ''}
   `;
 
   const allEngines = [...(data.engines?.yonma || []), ...(data.engines?.sanma || [])];
@@ -2681,7 +3356,7 @@ function renderSystemDiagnostics(data) {
       <td><strong>${e.game === 'sanma' ? '三麻听元' : '四麻听风'}</strong> ${escapeHtml(e.release)}</td>
       <td class="mono">${escapeHtml(e.profile)}</td>
       <td class="num">${e.searchSeconds}s</td>
-      <td><span class="badge ${e.verified ? 'badge-accent' : e.exists ? 'badge-warning' : 'badge-danger'}">${e.verified ? '校验通过' : e.exists ? '指纹不符' : '缺失'}</span></td>
+      <td><span class="badge ${e.verified ? 'badge-positive' : e.exists ? 'badge-warning' : 'badge-danger'}">${e.verified ? '校验通过' : e.exists ? '指纹不符' : '缺失'}</span></td>
       <td class="num">${e.sizeMB != null ? e.sizeMB.toFixed(2) + ' MB' : '—'}</td>
       <td class="mono">${escapeHtml(e.sha256Short || '—')}</td>
       <td class="mono path-cell" title="${escapeHtml(e.path)}">${escapeHtml(e.path)}</td>
@@ -2726,18 +3401,18 @@ function closeModal(id) {
 }
 
 // =========================================================================
-// Interactive Mouse Parallax on Shrine Stage & Atelier Stage
+// Interactive Mouse Parallax, Read-Only Tile Echo Hover & Safe Demo Preview
 // =========================================================================
 function bindParallaxEffects() {
   const shrine = $('#hero-tabletop-card');
   const layer = $('#figure-parallax-layer');
   if (shrine && layer) {
     shrine.addEventListener('mousemove', e => {
-      if (state.snapshot?.running) return;
+      if (state.lowPower || state.snapshot?.running || state.demoActive) return;
       const rect = shrine.getBoundingClientRect();
       const nx = (e.clientX - rect.left) / rect.width - 0.5;
       const ny = (e.clientY - rect.top) / rect.height - 0.5;
-      layer.style.transform = `translate3d(${(-nx * 14).toFixed(1)}px, ${(-ny * 8).toFixed(1)}px, 0)`;
+      layer.style.transform = `translate3d(${(-nx * 12).toFixed(1)}px, ${(-ny * 7).toFixed(1)}px, 0)`;
     });
     shrine.addEventListener('mouseleave', () => {
       layer.style.transform = 'translate3d(0, 0, 0)';
@@ -2748,6 +3423,7 @@ function bindParallaxEffects() {
   const atelierImg = $('#atelier-portrait-img');
   if (atelierWrap && atelierImg) {
     atelierWrap.addEventListener('mousemove', e => {
+      if (state.lowPower) return;
       const rect = atelierWrap.getBoundingClientRect();
       const nx = (e.clientX - rect.left) / rect.width - 0.5;
       const ny = (e.clientY - rect.top) / rect.height - 0.5;
@@ -2757,6 +3433,160 @@ function bindParallaxEffects() {
       atelierImg.style.transform = '';
     });
   }
+}
+
+function bindTileEchoHover() {
+  const stage = $('#hero-tabletop-card');
+  if (!stage) return;
+  let currentNorm = '';
+  const normBase = code => String(code ?? '').replace(/^([WBT])0$/, '$15');
+
+  const clearEcho = () => {
+    if (!currentNorm) return;
+    currentNorm = '';
+    stage.querySelectorAll('.mj-tile.is-tile-echo').forEach(el => el.classList.remove('is-tile-echo'));
+  };
+
+  stage.addEventListener('pointerover', e => {
+    const target = e.target?.closest?.('[data-tile], [data-hover-tile]');
+    const raw = target?.dataset?.tile || target?.dataset?.hoverTile || '';
+    const norm = normBase(raw);
+    if (!norm) {
+      clearEcho();
+      return;
+    }
+    if (norm === currentNorm) return;
+    clearEcho();
+    currentNorm = norm;
+    stage.querySelectorAll('.mj-tile[data-tile]').forEach(tileEl => {
+      if (normBase(tileEl.dataset.tile) === norm) {
+        tileEl.classList.add('is-tile-echo');
+      }
+    });
+  });
+
+  stage.addEventListener('pointerleave', clearEcho);
+}
+
+function buildDemoLiveState() {
+  return {
+    phase: 'in_game',
+    phaseLabel: '界面演示',
+    statusText: '静态演示数据 · 仅用于预览观战界面与主题效果',
+    account: '演示模式',
+    round: {wind: '东', hand: '2', honba: '1', label: '东2局 1本场', selfWind: '南', dora: ['B4']},
+    scores: [
+      {wind: '东', score: 29400, isSelf: false},
+      {wind: '南', score: 26800, isSelf: true},
+      {wind: '西', score: 21200, isSelf: false},
+      {wind: '北', score: 22600, isSelf: false},
+    ],
+    remaining: 26,
+    riichiSticks: 1,
+    hand: ['W2', 'W3', 'W4', 'B0', 'B6', 'B7', 'T3', 'T4', 'T5', 'T7', 'T8', 'Z5', 'Z5'],
+    lastDraw: {tile: 'W8', score: '99.6', at: '21:14:08', pending: false},
+    actionOffers: [
+      {code: 'LIZHI', label: '立直', asset: '/assets/majsoul-ui/op_lizhi.png', selected: true, score: 1842.5, winProbability: 46.8},
+      {code: 'PASS', label: '跳过', asset: '/assets/majsoul-ui/op_x.png', selected: false, score: 1520.0, winProbability: 44.1},
+    ],
+    callWaitClues: [
+      {time: '21:13:52', tile: 'Z6', kind: 'pair_hold', status: 'locked', text: '推断锁定：下家≥2发（86%）'},
+      {time: '21:13:34', tile: 'W5', kind: 'chi_shape', status: 'inferred', text: '停顿推断：上家吃五万形（1.4s 72% 短停）'},
+    ],
+    fakePauseNotice: {time: '21:13:18', text: '假停顿：1.2s，50s内停顿可信'},
+    thinking: {active: false, at: '21:14:09', offerTile: null, drawnTile: 'W8', monologue: null},
+    decision: {
+      actionText: '立直 八万',
+      tiles: ['W8'],
+      firstOpenReason: null,
+      offDelta: '+412.6',
+      winProb: '46.80%',
+      ronProb: '1.15%',
+      policyNote: null,
+      yakuman: null,
+      timing: {recognition: '96毫秒', decision: '1.82秒', searchSummary: '搜索完成 48210，3/3，2/2', operation: '42毫秒', total: '1.96秒'},
+      at: '21:14:09',
+    },
+    waits: [
+      {tile: 'T6', label: '六条', detail: '立直＋平和＋断幺九＋赤宝牌＋宝牌1；剩余3张', remaining: 3, furiten: false, furitenText: ''},
+      {tile: 'T9', label: '九条', detail: '立直＋平和＋赤宝牌＋宝牌1；剩余4张', remaining: 4, furiten: false, furitenText: ''},
+    ],
+    decisionHistory: [
+      {step: 1, time: '21:12:41', actionText: '打出 东', value: 185, offDelta: 0, pWin: 14.2, pRon: 0.1, foldProb: 4, shanten: 3},
+      {step: 2, time: '21:12:55', actionText: '打出 北', value: 340, offDelta: 155, pWin: 19.6, pRon: 0.25, foldProb: 5, shanten: 2},
+      {step: 3, time: '21:13:10', actionText: '打出 一万', value: 520, offDelta: 180, pWin: 24.4, pRon: 0.45, foldProb: 8, shanten: 2},
+      {step: 4, time: '21:13:26', actionText: '打出 九筒', value: 890, offDelta: 370, pWin: 31.8, pRon: 0.72, foldProb: 12, shanten: 1},
+      {step: 5, time: '21:13:43', actionText: '打出 中', value: 1180, offDelta: 290, pWin: 36.5, pRon: 1.48, foldProb: 18, shanten: 1},
+      {step: 6, time: '21:13:57', actionText: '打出 七万', value: 1430, offDelta: 250, pWin: 41.2, pRon: 1.62, foldProb: 22, shanten: 1},
+      {step: 7, time: '21:14:09', actionText: '立直 八万', value: 1842.5, offDelta: 412.5, pWin: 46.8, pRon: 1.15, foldProb: 9, shanten: 0, isRiichi: true},
+    ],
+    analysis: {
+      response: 'LIZHI W8',
+      actionMeta: {kind: 'LIZHI', label: '立直 八万', discardTile: 'W8', meldTiles: [], tiles: ['W8']},
+      visibleHand: ['W2', 'W3', 'W4', 'B0', 'B6', 'B7', 'T3', 'T4', 'T5', 'T7', 'T8', 'Z5', 'Z5', 'W8'],
+      drawnTile: 'W8',
+      dora: ['B4'],
+      value: 1842.5,
+      offDelta: 412.5,
+      pWin: 46.8,
+      pRon: 1.15,
+      foldProbability: 9.0,
+      turnWinProb: 18.4,
+      topGap: 322.5,
+      policy: 'attack',
+      shanten: 0,
+      expectedLoss: 92,
+      insights: {selectedUke: 7, horizon: 6, forecastDealIn: 7.4, foldReference: -480},
+      handProfile: {
+        shanten: 0,
+        yakuHints: [
+          {label: '门清听牌', tone: 'positive'},
+          {label: '宝牌 ×2（含赤1）', tone: 'gold'},
+          {label: '役牌对（白）', tone: 'info'},
+        ],
+      },
+      ranked: [
+        {rank: 1, response: 'LIZHI W8', kind: 'LIZHI', label: '立直 八万', discardTile: 'W8', score: 1842.5, deltaFromBest: 0, winProbability: 46.8, pRon: 1.15, foldProbability: 9, uke: 7, shanten: 0, isSelected: true, routeTag: '立直冲锋', firstOpenReasons: []},
+        {rank: 2, response: 'PLAY W8', kind: 'PLAY', label: '打出 八万', discardTile: 'W8', score: 1520.0, deltaFromBest: -322.5, winProbability: 44.1, pRon: 1.15, foldProbability: 14, uke: 7, shanten: 0, isSelected: false, routeTag: '默听进攻', firstOpenReasons: []},
+        {rank: 3, response: 'PLAY T8', kind: 'PLAY', label: '打出 八条', discardTile: 'T8', score: 610.2, deltaFromBest: -1232.3, winProbability: 21.5, pRon: 0.42, foldProbability: 38, uke: 11, shanten: 1, isSelected: false, routeTag: '门清推进', firstOpenReasons: []},
+        {rank: 4, response: 'PLAY Z5', kind: 'PLAY', label: '打出 白', discardTile: 'Z5', score: -425.0, deltaFromBest: -2267.5, winProbability: 6.2, pRon: 0.08, foldProbability: 84, uke: 4, shanten: 2, isSelected: false, routeTag: '安全兜牌', firstOpenReasons: []},
+      ],
+      table: {
+        players: 4,
+        wallRemaining: 26,
+        seats: [
+          {seat: 0, windLabel: '东', posLabel: '上家', isSelf: false, score: 29400, riichi: true, melds: [], kitas: 0, readyProb: 100, pRon: 0.9, meanPoints: 7700, dangerLevel: 'caution', latestDiscard: {tile: 'B9', riichi: true, tsumogiri: false}, river: [{tile: 'Z3', tsumogiri: false}, {tile: 'W9', tsumogiri: true}, {tile: 'B1', tsumogiri: false}, {tile: 'B9', riichi: true, tsumogiri: false}]},
+          {seat: 1, windLabel: '南', posLabel: '自家', isSelf: true, score: 26800, riichi: false, melds: [], kitas: 0, readyProb: null, pRon: null, meanPoints: null, dangerLevel: 'self', latestDiscard: {tile: 'W7', riichi: false, tsumogiri: false}, river: [{tile: 'Z1', tsumogiri: false}, {tile: 'Z4', tsumogiri: true}, {tile: 'W1', tsumogiri: false}, {tile: 'B9', tsumogiri: false}, {tile: 'Z7', tsumogiri: true}, {tile: 'W7', tsumogiri: false}]},
+          {seat: 2, windLabel: '西', posLabel: '下家', isSelf: false, score: 21200, riichi: false, melds: [{kind: 'PENG', tiles: ['Z6', 'Z6', 'Z6'], calledTile: 'Z6'}], kitas: 0, readyProb: 42, pRon: 0.25, meanPoints: 3900, dangerLevel: 'safe', latestDiscard: {tile: 'T1', riichi: false, tsumogiri: true}, river: [{tile: 'W9', tsumogiri: false}, {tile: 'B1', tsumogiri: true}, {tile: 'T1', tsumogiri: true}]},
+          {seat: 3, windLabel: '北', posLabel: '对家', isSelf: false, score: 22600, riichi: false, melds: [], kitas: 0, readyProb: 12, pRon: 0.0, meanPoints: 2600, dangerLevel: 'safe', latestDiscard: {tile: 'Z2', riichi: false, tsumogiri: false}, river: [{tile: 'T9', tsumogiri: false}, {tile: 'Z2', tsumogiri: false}]},
+        ],
+      },
+      search: {nodes: 48210, decisionSeconds: 1.82, elapsedMs: 1820, budgetId: '5p5', progressLayer: {completed: 3, target: 3}},
+      monologue: '听牌就绪，宣言立直八万！和牌率 46.8%、放铳仅 1.15%，向全场施加立直压力！',
+      at: '21:14:09',
+    },
+    runtime: {avgDecisionMs: 1640, lastDecisionMs: 1820, lastNodes: 48210, activeBudget: '5p5'},
+    stats: {decisions: 7, hands: 2, recoveries: 0, errors: 0},
+  };
+}
+
+function enterDemoPreview() {
+  if (state.snapshot?.running) return;
+  state.demoActive = true;
+  state.demoLive = buildDemoLiveState();
+  resetLiveRenderCache();
+  soundFx.softChime();
+  renderSnapshot(state.snapshot || {running: false, exitCode: null, live: {}});
+  showToast('已进入观战界面演示（纯前端预览，不影响真实游戏）');
+}
+
+function exitDemoPreview() {
+  if (!state.demoActive) return;
+  state.demoActive = false;
+  state.demoLive = null;
+  resetLiveRenderCache();
+  soundFx.uiTick();
+  renderSnapshot(state.snapshot || {running: false, exitCode: null, live: {}});
 }
 
 // =========================================================================
@@ -2771,6 +3601,10 @@ function bindEvents() {
   $('#subpage-close-btn')?.addEventListener('click', () => switchView('console'));
   $('#subpage-backdrop')?.addEventListener('click', () => switchView('console'));
   $('#open-atelier-quick-btn')?.addEventListener('click', () => switchView('characters'));
+  $('#open-system-quick-btn')?.addEventListener('click', () => switchView('system'));
+  $('#open-stats-quick-btn')?.addEventListener('click', () => switchView('stats'));
+  $('#preview-demo-btn')?.addEventListener('click', enterDemoPreview);
+  $('#exit-demo-btn')?.addEventListener('click', exitDemoPreview);
 
   $('#chameleon-toggle-btn')?.addEventListener('click', () => {
     state.chameleonEnabled = !state.chameleonEnabled;
@@ -2790,7 +3624,6 @@ function bindEvents() {
 
   // Companion Shrine Interactions
   $('#shrine-figure-stage')?.addEventListener('click', e => patCompanion(e));
-  $('#board-companion-cameo')?.addEventListener('click', e => patCompanion(e));
 
   // Live valuation chart mode toggle & live rivers drawer toggle
   $$('#live-chart-mode-tabs [data-live-chart]').forEach(btn => {
@@ -2798,9 +3631,11 @@ function bindEvents() {
       $$('#live-chart-mode-tabs [data-live-chart]').forEach(b => b.classList.remove('is-active'));
       btn.classList.add('is-active');
       state.liveChartMode = btn.dataset.liveChart;
+      state.renderCache.chartKey = '';
       soundFx.uiTick();
-      if (state.snapshot?.live) {
-        renderLiveValueChart($('#live-val-chart'), state.snapshot.live.decisionHistory || [], {mode: state.liveChartMode});
+      const activeLive = state.demoActive && !state.snapshot?.running ? state.demoLive : state.snapshot?.live;
+      if (activeLive) {
+        renderLiveValueChart($('#live-val-chart'), activeLive.decisionHistory || [], {mode: state.liveChartMode});
       }
     });
   });
@@ -2808,13 +3643,99 @@ function bindEvents() {
   $('#live-river-toggle')?.addEventListener('click', () => {
     state.liveRiversExpanded = !state.liveRiversExpanded;
     soundFx.uiTick();
-    if (state.snapshot) renderLiveBoard(state.snapshot.live, state.snapshot.running);
+    const activeLive = state.demoActive && !state.snapshot?.running ? state.demoLive : state.snapshot?.live;
+    if (activeLive) renderLiveBoard(activeLive, Boolean(state.snapshot?.running));
+  });
+
+  // Preset select / save / delete
+  $('#preset-select')?.addEventListener('change', e => {
+    const id = e.target.value;
+    state.selectedPresetId = id;
+    const preset = state.presets.find(p => p.id === id);
+    if (preset?.options) {
+      const o = preset.options;
+      state.launch = {
+        ...state.launch,
+        players: o.players === 3 ? 3 : 4,
+        scheduledWinds: Number(o.scheduledWinds) === 2 ? 2 : 1,
+        room: o.room || null,
+        fastStart: Boolean(o.fastStart),
+        shortOnly: Boolean(o.shortOnly),
+        singleMatch: Boolean(o.singleMatch),
+        saveAllScreenshots: Boolean(o.saveAllScreenshots),
+        naku: o.naku === undefined ? true : Boolean(o.naku),
+      };
+      soundFx.uiTick();
+      syncFormFromLaunch();
+      showToast(`已应用预设「${preset.name}」`);
+    } else {
+      renderPresetsSelect();
+    }
+  });
+
+  $('#preset-save-btn')?.addEventListener('click', () => {
+    const nameInput = $('#preset-name-input');
+    const descInput = $('#preset-desc-input');
+    const cmdEl = $('#preset-modal-cmd');
+    const {windowId: _ignoredWin, ...cleanLaunch} = state.launch;
+    if (cmdEl) cmdEl.textContent = buildLocalCommandPreview(cleanLaunch);
+    if (nameInput) nameInput.value = '';
+    if (descInput) descInput.value = '';
+    openModal('preset-save-modal');
+    requestAnimationFrame(() => nameInput?.focus());
+  });
+
+  $('#preset-save-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const name = $('#preset-name-input')?.value?.trim() || '';
+    const description = $('#preset-desc-input')?.value?.trim() || '';
+    if (!name) return;
+    const btn = $('#preset-save-confirm-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const {windowId: _ignoredWin, ...cleanOptions} = state.launch;
+      const saved = await apiJson('/api/presets', {
+        method: 'POST',
+        body: JSON.stringify({name, description, options: cleanOptions}),
+      });
+      state.selectedPresetId = saved.id;
+      closeModal('preset-save-modal');
+      await loadPresetsList();
+      soundFx.softChime();
+      showToast(`已保存自定义预设「${saved.name}」`);
+    } catch (err) {
+      showToast(`保存预设失败：${err.message}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('#preset-delete-btn')?.addEventListener('click', async () => {
+    const active = state.presets.find(p => p.id === state.selectedPresetId && !p.builtin);
+    if (!active) return;
+    try {
+      await apiJson(`/api/presets/${encodeURIComponent(active.id)}`, {method: 'DELETE'});
+      state.selectedPresetId = '';
+      await loadPresetsList();
+      soundFx.uiTick();
+      showToast(`已删除预设「${active.name}」`);
+    } catch (err) {
+      showToast(`删除预设失败：${err.message}`, 'error');
+    }
   });
 
   // Launch form controls
   $$('#launch-form [data-field="players"]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.launch.players = Number(btn.dataset.value);
+      soundFx.uiTick();
+      syncFormFromLaunch();
+    });
+  });
+
+  $$('#launch-form [data-field="scheduledWinds"]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.launch.scheduledWinds = Number(btn.dataset.value) === 2 ? 2 : 1;
       soundFx.uiTick();
       syncFormFromLaunch();
     });
@@ -2828,15 +3749,41 @@ function bindEvents() {
     });
   });
 
-  $('#opt-fast-start').addEventListener('change', e => {
+  $('#opt-naku')?.addEventListener('change', e => {
+    state.launch.naku = e.target.checked;
+    soundFx.uiTick();
+    syncFormFromLaunch();
+  });
+  $('#opt-single-match')?.addEventListener('change', e => {
+    state.launch.singleMatch = e.target.checked;
+    soundFx.uiTick();
+    syncFormFromLaunch();
+  });
+  $('#opt-fast-start')?.addEventListener('change', e => {
     state.launch.fastStart = e.target.checked;
     soundFx.uiTick();
     syncFormFromLaunch();
   });
-  $('#opt-short-only').addEventListener('change', e => {
+  $('#opt-short-only')?.addEventListener('change', e => {
     state.launch.shortOnly = e.target.checked;
     soundFx.uiTick();
     syncFormFromLaunch();
+  });
+  $('#opt-save-screenshots')?.addEventListener('change', e => {
+    state.launch.saveAllScreenshots = e.target.checked;
+    soundFx.uiTick();
+    syncFormFromLaunch();
+  });
+
+  $('#copy-cmd-btn')?.addEventListener('click', async () => {
+    const cmd = $('#launch-cmd-preview')?.textContent || buildLocalCommandPreview(state.launch);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      soundFx.uiTick();
+      showToast('已复制启动命令到剪贴板');
+    } catch {
+      showToast('无法访问剪贴板，请手动复制', 'warn');
+    }
   });
 
   $('#launch-form').addEventListener('submit', e => {
@@ -2874,8 +3821,12 @@ function bindEvents() {
     card.classList.toggle('is-collapsed', !expanded);
     if (btn) btn.setAttribute('aria-expanded', String(expanded));
     if (hint) hint.textContent = expanded ? '收起' : '点击展开';
-    if (expanded && state.autoScroll) {
-      setTimeout(() => scrollLogToBottom(), 230);
+    if (expanded) {
+      if (state.logsDirtyWhileCollapsed) {
+        rerenderLogs();
+      } else if (state.autoScroll) {
+        setTimeout(() => scrollLogToBottom(), 200);
+      }
     }
   };
   $('#log-toggle-btn')?.addEventListener('click', e => {
@@ -2886,6 +3837,12 @@ function bindEvents() {
   $('#log-head-close-btn')?.addEventListener('click', e => {
     e.stopPropagation();
     setLogExpanded(false);
+  });
+  $('#stat-errors-btn')?.addEventListener('click', () => {
+    $$('#log-category-tabs .filter-pill').forEach(b => b.classList.toggle('is-active', b.dataset.cat === 'alert'));
+    state.logCategory = 'alert';
+    setLogExpanded(true);
+    rerenderLogs();
   });
 
   // Log toolbar
@@ -2924,8 +3881,12 @@ function bindEvents() {
   });
 
   $('#log-clear-btn').addEventListener('click', async () => {
-    await apiJson('/api/logs/clear', {method: 'POST', body: '{}'});
-    showToast('已清空运行日志');
+    try {
+      await apiJson('/api/logs/clear', {method: 'POST', body: '{}'});
+      showToast('已清空运行日志');
+    } catch (err) {
+      showToast(`清空日志失败：${err?.message || '未知错误'}`, 'error');
+    }
   });
 
   // Stats filters & chart modes
@@ -3152,7 +4113,7 @@ function bindEvents() {
     if (isAnyModalOpen()) return;
 
     const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-    if (e.ctrlKey && e.key === 'Enter' && state.activeView === 'console' && !state.snapshot?.running) {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && state.activeView === 'console' && !state.snapshot?.running) {
       e.preventDefault();
       startController();
       return;
@@ -3189,19 +4150,39 @@ function bindEvents() {
     }
 
     const viewKeys = {'1': 'console', '2': 'stats', '3': 'gallery', '4': 'replay', '5': 'characters', '6': 'system'};
+    const lowKey = e.key.toLowerCase();
     if (viewKeys[e.key]) {
       switchView(viewKeys[e.key]);
     } else if (e.key === '?') {
       openModal('shortcuts-modal');
+    } else if (lowKey === 'd' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      soundFx.uiTick();
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark', {toast: true});
+    } else if (lowKey === 'p' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      soundFx.uiTick();
+      applyLowPower(!state.lowPower, {toast: true});
+    } else if (lowKey === 'l' && state.activeView === 'console' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const collapsed = $('#log-card')?.classList.contains('is-collapsed');
+      setLogExpanded(Boolean(collapsed));
+    } else if (e.key === '[' && state.activeView === 'console' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const collapsed = $('#workspace-grid')?.classList.contains('is-dock-collapsed');
+      setDockCollapsed(!collapsed);
+    } else if (lowKey === 'r' && state.activeView === 'console' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const btn = $('#live-river-toggle');
+      if (btn && !btn.hidden) btn.click();
     } else if (e.key === '/') {
       e.preventDefault();
-      if (state.activeView === 'console') $('#log-search-input')?.focus();
+      if (state.activeView === 'console') {
+        setLogExpanded(true);
+        $('#log-search-input')?.focus();
+      }
       if (state.activeView === 'gallery') $('#gallery-search-input')?.focus();
       if (state.activeView === 'characters') $('#char-search-input')?.focus();
     }
   });
 
   bindParallaxEffects();
+  bindTileEchoHover();
 
   // Keep right tabletop aligned with left dock when log is collapsed, without shrinking when log expands
   const dockEl = $('.control-dock');
@@ -3215,9 +4196,10 @@ function bindEvents() {
 async function init() {
   initThemeAndSensory();
   bindEvents();
-  syncFormFromLaunch();
+  syncFormFromLaunch({persist: false});
   requestAnimationFrame(() => syncConsoleRailHeight());
   connectEvents();
+  loadPresetsList();
   loadCharacterCatalog();
   runWindowProbe({silent: true});
   try {

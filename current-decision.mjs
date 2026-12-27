@@ -4,6 +4,7 @@ import {assertVisibleHand} from './hand-ledger.mjs';
 import {roundIdentity} from './round-boundary.mjs';
 import {frameScale} from './discard-target.mjs';
 import {callCombinations} from './planned-call-choice.mjs';
+import {effectivePrevKitaCount} from './kita-evidence.mjs';
 
 const meldEvidence=frame=>Object.fromEntries(GAME.positions.map(p=>{
  const m=p==='self'?frame.own_melds:frame.opponent_melds?.[p];
@@ -157,29 +158,72 @@ export function currentDecision(session,before,frame,recent,{consumed=[],publicM
   // The recognizer keeps the separate drawn tile last. Confirm the other
   // tiles exactly, so a changed hand can never be treated as a new draw.
   try{assertVisibleHand(session.ledger,visible.slice(0,-1));}catch{return null;}
-  // Preserve readable new public tails even if an unrelated region or old
-  // anchor was marked incomplete. Never fabricate an unread tile identity.
-  const prefix=[];let compatible=true;
+  // Preserve readable new public tails per seat independently so one incomplete
+  // river never discards another seat's verified LIZHI/PLAY events.
+  const prefix=[];
   const start=publicMode?session.ledger.lastPlayer:round.seats.self;
-  if(!Number.isInteger(start))compatible=false;
-  for(let n=1;compatible&&n<GAME.players;n++){
-   const seat=(start+n)%GAME.players;if(seat===round.seats.self)break;
-   const p=Object.keys(round.seats).find(p=>round.seats[p]===seat);
-   const a=before.rivers?.[p],b=frame.rivers?.[p];
-   if(!a||!b||a.tiles.some((t,i)=>t.tile!==b.tiles[i]?.tile)||b.tiles.length<a.tiles.length){compatible=false;break;}
-   for(const [i,t] of b.tiles.slice(a.tiles.length).entries()){
-    if(!t.color?.verified||t.tracking||typeof t.sideways!=='boolean'){compatible=false;break;}
-    if(i||session.requests?.at(-1)?.state!==`3 ${seat} DRAW`)prefix.push({state:`3 ${seat} DRAW`,validact:null,historyOrderCertain:false});
-    if(GAME.sanma&&i===0){
-     const old=before.kita?.[p]?.count,now=frame.kita?.[p]?.count;
-     if(Number.isInteger(old)&&Number.isInteger(now)&&now>=old&&now<=4)
-      for(let n=old;n<now;n++)prefix.push({state:`3 ${seat} KITA Z4`,validact:null,historyOrderCertain:false},{state:`3 ${seat} DRAW`,validact:null,historyOrderCertain:false});
+  const declared=new Set();
+  for(const q of session.requests??[]){
+   const m=/^3 ([0-3]) LIZHI /.exec(q?.state??'');
+   if(m)declared.add(Number(m[1]));
+  }
+  if(Number.isInteger(start)){
+   for(let n=1;n<GAME.players;n++){
+    const seat=(start+n)%GAME.players;if(seat===round.seats.self)break;
+    const p=Object.keys(round.seats).find(p=>round.seats[p]===seat);
+    const a=before.rivers?.[p],b=frame.rivers?.[p];
+    if(!b?.tiles?.length)continue;
+    const seatCompatible=Boolean(a&&b.tiles.length>=a.tiles.length&&!a.tiles.some((t,i)=>t.tile!==b.tiles[i]?.tile));
+    if(seatCompatible){
+     const seatEvents=[];let ok=true;
+     for(const [i,t] of b.tiles.slice(a.tiles.length).entries()){
+      if(!t.color?.verified||t.tracking||typeof t.sideways!=='boolean'){ok=false;break;}
+      if(i||session.requests?.at(-1)?.state!==`3 ${seat} DRAW`)seatEvents.push({state:`3 ${seat} DRAW`,validact:null,historyOrderCertain:false});
+      if(GAME.sanma&&i===0){
+       const now=frame.kita?.[p]?.count,old=effectivePrevKitaCount(before.kita?.[p],now);
+       if(Number.isInteger(old)&&Number.isInteger(now)&&now>=old&&now<=4)
+        for(let k=old;k<now;k++)seatEvents.push({state:`3 ${seat} KITA Z4`,validact:null,historyOrderCertain:false},{state:`3 ${seat} DRAW`,validact:null,historyOrderCertain:false});
+      }
+      seatEvents.push({state:`3 ${seat} ${t.sideways?'LIZHI':'PLAY'} ${t.tile}`,validact:null,historyOrderCertain:false});
+     }
+     if(ok){
+      prefix.push(...seatEvents);
+      if(seatEvents.some(e=>e.state.startsWith(`3 ${seat} LIZHI `)))declared.add(seat);
+      continue;
+     }
     }
-    prefix.push({state:`3 ${seat} ${t.sideways?'LIZHI':'PLAY'} ${t.tile}`,validact:null,historyOrderCertain:false});
+    // Even if this seat's river prefix is partially incompatible, never drop
+    // a newly verified sideways riichi declaration for an undeclared seat.
+    if(!declared.has(seat)){
+     const riichiTile=b.tiles.find(t=>t?.sideways===true&&t.color?.verified&&!t.tracking&&t.tile);
+     if(riichiTile){
+      prefix.push({state:`3 ${seat} DRAW`,validact:null,historyOrderCertain:false});
+      prefix.push({state:`3 ${seat} LIZHI ${riichiTile.tile}`,validact:null,historyOrderCertain:false});
+      declared.add(seat);
+     }
+    }
    }
   }
-  if(consumed.some((s,i)=>prefix[i]?.state!==s))compatible=false;
-  return {requests:[...(compatible?prefix.slice(consumed.length):[]),{state:`2 ${visible.at(-1)}`,validact:'PLAY'}],estimated:true,
+  const consumedMatch=consumed.every((s,i)=>prefix[i]?.state===s);
+  let keptPrefix;
+  if(consumedMatch){
+   keptPrefix=prefix.slice(consumed.length);
+  }else{
+   keptPrefix=[];
+   const lastCommitted=session.requests?.at(-1)?.state??null;
+   const lastConsumed=consumed.at(-1)??null;
+   for(const e of prefix){
+    const m=/^3 ([0-3]) LIZHI /.exec(e.state);
+    if(!m||consumed.includes(e.state))continue;
+    const drawState=`3 ${m[1]} DRAW`;
+    const prevState=keptPrefix.at(-1)?.state??lastConsumed??lastCommitted;
+    if(prevState!==drawState){
+     keptPrefix.push({state:drawState,validact:null,historyOrderCertain:false});
+    }
+    keptPrefix.push(e);
+   }
+  }
+  return {requests:[...keptPrefix,{state:`2 ${visible.at(-1)}`,validact:'PLAY'}],estimated:true,
    assumptions:['历史观察未能完整衔接；保留已提交历史，以与账本完全一致的当前手牌和新摸牌立即决策，不重建']};
  }
  if(frame.controls?.PASS){

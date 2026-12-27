@@ -1,8 +1,8 @@
 import {roundIdentity} from './round-boundary.mjs';
 import {GAME} from './game-rules.mjs';
-import {offsetButtonCenter} from './discard-target.mjs';
 import {confirmedNorthStock} from './kita-evidence.mjs';
 import {hasSeparatedDraw} from './draw-separation.mjs';
+import {offsetButtonCenter} from './discard-target.mjs';
 import {declaredSeats} from './confirmed-riichi.mjs';
 import {shapeWaits} from './tenpai-hint.mjs';
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -10,19 +10,103 @@ const wall=f=>f.round?.remaining?.estimated?f.round.remaining.observedValue:f.ro
 const tiles=f=>f.hand?.tiles?.map(t=>t.tile)??[];
 const river=r=>r.tiles.map(t=>[t.tile,t.sideways]);
 const groups=m=>m?.groups?.map(g=>[g.kind,g.tiles?.map(t=>t.tile??t)]);
+export function hasNorth(frame){
+ return frame?.hand?.complete&&!frame.hand.rejected?.length&&tiles(frame).includes('Z4');
+}
 export function hasSpareNorth(frame){
  return frame?.hand?.complete&&!frame.hand.rejected?.length&&tiles(frame).filter(t=>t==='Z4').length>1;
 }
-export function singleNorthReady(frame){
- return hasSpareNorth(frame)&&!!frame.controls?.KITA&&frame.auto_kita?.verified&&frame.auto_kita.enabled===false;
+export function singleNorthReady(frame,{requireSpare=true}={}){
+ const northOk=requireSpare?hasSpareNorth(frame):hasNorth(frame);
+ return Boolean(northOk&&frame?.controls?.KITA&&frame.auto_kita?.verified&&frame.auto_kita.enabled===false);
 }
-export function automaticNorthDraw(frame,toggleState,draw){
+export function spareNorthPauseKey(frame){
+ return JSON.stringify([frame?.kita?.self?.count??null,wall(frame)??null,tiles(frame)]);
+}
+const normTile=t=>t&&t[1]==='0'?t[0]+'5':t;
+const isTerminalOrHonor=t=>typeof t==='string'&&/^([WBT][19]|Z[1-7])$/.test(t);
+function isOpeningFirstTurnForKyushu(frame){
+ for(const p of GAME.positions){
+  const river=frame.rivers?.[p],meld=p==='self'?frame.own_melds:frame.opponent_melds?.[p];
+  if(meld?.groups?.length||river?.tiles?.length>(p==='self'?0:1))return false;
+ }
+ if(GAME.positions.some(p=>!frame.rivers?.[p]?.complete||!(p==='self'?frame.own_melds:frame.opponent_melds?.[p])?.complete))return false;
+ const seats=frame.round?.seat_identity;
+ if(!seats?.verified||!Number.isInteger(seats.seats?.self))return false;
+ for(const p of GAME.positions){
+  if(!Number.isInteger(seats.seats[p]))return false;
+  if(frame.rivers[p].tiles.length!==(seats.seats[p]<seats.seats.self?1:0))return false;
+ }
+ return true;
+}
+function validShapeWaits(handTiles,ownMelds){
+ const rawWaits=shapeWaits(handTiles,ownMelds);
+ if(!rawWaits?.length)return [];
+ return GAME.sanma?rawWaits.filter(w=>!/^W[2-8]$/.test(w)):rawWaits;
+}
+export function hasOtherKitaBlockingAction(frame,{validact=null,riichi=false}={}){
+ if(validact&&/(?:^|,)(?:LIZHI|ANGANG|BUGANG|GANG|KYUSHU|TSUMO|HU)\b/.test(String(validact)))return true;
+ const c=frame?.controls;
+ if(c&&(c.LIZHI||c.TSUMO||c.HU||c.ANGANG||c.BUGANG||c.GANG||c.KYUSHU))return true;
+ if(!frame?.hand?.complete||frame.hand.rejected?.length||!frame.own_melds?.complete)return false;
+ const ownMelds=frame.own_melds.groups??[];
+ const hand=tiles(frame);
+ if(hand.length!==14-3*ownMelds.length)return false;
+ const isRiichi=riichi===true||!!frame.rivers?.self?.tiles?.some(t=>t.sideways===true);
+ const rem=wall(frame);
+ const totalKans=GAME.positions.flatMap(p=>(p==='self'?frame.own_melds:frame.opponent_melds?.[p])?.groups??[])
+  .filter(g=>['GANG','ANGANG','BUGANG'].includes(g.kind)).length;
+ const totalNorths=GAME.sanma
+  ?GAME.positions.reduce((n,p)=>n+(Number.isInteger(frame.kita?.[p]?.count)?frame.kita[p].count:0),0)
+  :0;
+ const canKan=!(Number.isInteger(rem)&&rem<1)&&totalKans<4&&(!GAME.sanma||totalKans+totalNorths<8);
+ if(isRiichi){
+  if(!canKan)return false;
+  const draw=normTile(hand.at(-1));
+  return draw!=='Z4'&&hand.filter(t=>normTile(t)===draw).length===4;
+ }
+ if(canKan){
+  const counts=new Map();
+  for(const t of hand){
+   const k=normTile(t);
+   counts.set(k,(counts.get(k)??0)+1);
+   if(k!=='Z4'&&counts.get(k)===4)return true;
+  }
+  for(const g of ownMelds){
+   if(g.kind==='PENG'&&g.tiles?.length){
+    const k=normTile(g.tiles[0]?.tile??g.tiles[0]);
+    if(counts.has(k))return true;
+   }
+  }
+ }
+ // Self-draw win (TSUMO) always pauses AutoKita even before the button appears.
+ const drawn=normTile(hand.at(-1));
+ if(validShapeWaits(hand.slice(0,-1),ownMelds).includes(drawn))return true;
+ const closedHand=!ownMelds.some(m=>m.kind&&m.kind!=='ANGANG');
+ if(!closedHand)return false;
+ // Opening first-turn nine terminals (KYUSHU) pauses AutoKita.
+ if(ownMelds.length===0&&hand.length===14&&new Set(hand.filter(isTerminalOrHonor)).size>=9&&isOpeningFirstTurnForKyushu(frame))return true;
+ // Menzen tenpai eligible for LIZHI pauses AutoKita even on the first frame before LIZHI button appears.
+ const selfScore=frame.table_scores?.scores?.self?.value;
+ const canRiichi=!(Number.isInteger(rem)&&rem<GAME.players)&&!(Number.isInteger(selfScore)&&selfScore<1000);
+ if(canRiichi){
+  for(const discard of new Set(hand)){
+   const rest=hand.slice();
+   rest.splice(rest.indexOf(discard),1);
+   if(validShapeWaits(rest,ownMelds).length>0)return true;
+  }
+ }
+ return false;
+}
+export function automaticNorthDraw(frame,toggleState,draw,{riichi=false}={}){
  if(!GAME.sanma||!frame)return false;
- const enabled=toggleState?.requested||toggleState?.confirmed||(frame.auto_kita?.verified&&frame.auto_kita.enabled);
+ const enabled=frame.auto_kita?.verified
+  ?frame.auto_kita.enabled===true
+  :Boolean(toggleState?.requested||toggleState?.confirmed);
  if(!enabled)return false;
- // Mahjong Soul pauses in-game AutoKita whenever LIZHI / TSUMO / HU is offered
- // (e.g. a replacement draw enters tenpai while another Z4 remains in hand).
- if(frame.controls?.LIZHI||frame.controls?.TSUMO||frame.controls?.HU)return false;
+ // Mahjong Soul pauses in-game AutoKita whenever any other own-draw candidate action
+ // (LIZHI / TSUMO / HU / ANGANG / BUGANG / GANG / KYUSHU) is available.
+ if(hasOtherKitaBlockingAction(frame,{riichi}))return false;
  // Automatic extraction cannot occur when the wall is empty or total kans + kita reached 8.
  const rem=wall(frame);
  if(Number.isInteger(rem)&&rem<1)return false;
@@ -33,7 +117,11 @@ export function automaticNorthDraw(frame,toggleState,draw){
  if(draw==='Z4')return true;
  if(!frame.hand?.complete||!frame.own_melds?.complete||
     frame.hand.tiles.length!==14-3*frame.own_melds.groups.length)return false;
- return frame.hand.tiles.at(-1)?.tile==='Z4'||!!(frame.controls?.KITA&&frame.hand.tiles.some(t=>t.tile==='Z4'));
+ const isRiichi=riichi===true||!!frame.rivers?.self?.tiles?.some(t=>t.sideways===true);
+ if(isRiichi)return frame.hand.tiles.at(-1)?.tile==='Z4';
+ const drawn=draw??frame.hand.tiles.at(-1)?.tile;
+ if(drawn!=='Z4'&&toggleState?.pausedKey&&toggleState.pausedKey===spareNorthPauseKey(frame))return false;
+ return frame.hand.tiles.some(t=>t.tile==='Z4');
 }
 export function unchangedKitaTable(a,b,{local=false}={}){
  const id=roundIdentity(a);

@@ -10,7 +10,8 @@ export function callAfterDiscard(decision,before,after,{actor,oldMelds,newMelds}
   const confirmation=verifyDiscard(decision,before,after);
   if(confirmation.nextDraw)throw Error('Call followed by an unaccounted own draw');
   const a=before.round,b=after.round;
-  if(a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||!equal(a.counters,b.counters))throw Error('Round or deposits changed');
+  const sticksRegressed=Number.isInteger(a.counters?.riichi_sticks)&&Number.isInteger(b.counters?.riichi_sticks)&&b.counters.riichi_sticks<a.counters.riichi_sticks;
+  if(a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||a.counters?.honba!==b.counters?.honba||sticksRegressed)throw Error('Round or deposits changed');
   if(!a.seat_identity.verified||!b.seat_identity.verified||!equal(a.seat_identity.seats,b.seat_identity.seats))throw Error('Unknown seats');
   if(!Number.isInteger(a.remaining.value)||a.remaining.value-b.remaining.value!==1)throw Error('Exactly one intervening draw required');
   const seats=a.seat_identity.seats,source=(seats.self+1)%GAME.players;

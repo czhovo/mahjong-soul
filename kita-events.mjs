@@ -1,7 +1,7 @@
 import {GAME} from './game-rules.mjs';
 import {roundIdentity} from './round-boundary.mjs';
 import {depositsConsistent} from './riichi-deposits.mjs';
-import {confirmedNorthStock} from './kita-evidence.mjs';
+import {confirmedNorthStock,effectivePrevKitaCount} from './kita-evidence.mjs';
 import {northDraws} from './auto-kita-effect.mjs';
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const fail=reason=>({verified:false,reason,requests:[]});
@@ -12,7 +12,7 @@ export function kitaTransition(before,after,session){
  if(!GAME.sanma)return null;
  const counts={},discards={};
  for(const p of GAME.positions){
-  const a=before.kita?.[p]?.count,b=after.kita?.[p]?.count;
+  const b=after.kita?.[p]?.count,a=effectivePrevKitaCount(before.kita?.[p],b);
   counts[p]=Number.isInteger(a)&&Number.isInteger(b)?b-a:0;
  }
  if(!Object.values(counts).some(Boolean))return null;

@@ -53,18 +53,21 @@ export function reviseOlderDiscard(marks,session,raw,conflicts){
  }
  for(const c of conflicts){
   const pos=c.position,region=raw.rivers?.[pos],seat=r.seats[pos],row=rows[seat];
-  if(pos==='self'||!region?.complete||region.rejected?.length||!row||c.previous===c.observed||c.previousSideways!==c.observedSideways)continue;
+  if(pos==='self'||!region?.complete||region.rejected?.length||!row)continue;
   const slot=c.slot,t=region.tiles[slot],old=row[slot];
+  const isRiichiUpgrade=Boolean(c.previous===c.observed&&c.previousSideways===false&&c.observedSideways===true&&old?.kind==='PLAY'&&!row.some(q=>q.kind==='LIZHI'));
+  if(!isRiichiUpgrade&&(c.previous===c.observed||c.previousSideways!==c.observedSideways))continue;
   if(!direct(t)||t.tile!==c.observed||t.row*6+t.column!==slot||old?.tile!==c.previous||!['PLAY','LIZHI'].includes(old.kind))continue;
   if(tileClaimedInCurrentMelds(raw,r,pos,old.tile))continue;
   if(row.length>region.tiles.length||!row.every((q,i)=>i===slot||q.tile===region.tiles[i].tile))continue;
-  const key=JSON.stringify([r,pos,slot,old.index,old.tile,t.tile]);seen.add(key);
+  const nextKind=isRiichiUpgrade?'LIZHI':old.kind;
+  const key=JSON.stringify([r,pos,slot,old.index,old.tile,t.tile,nextKind]);seen.add(key);
   if(!marks.has(key)){marks.set(key,raw.id);continue;}
   if(marks.get(key)===raw.id)continue;
-  const index=old.index,request=session.requests[index],was=request.state,state='3 '+seat+' '+old.kind+' '+t.tile;
+  const index=old.index,request=session.requests[index],was=request.state,state='3 '+seat+' '+nextKind+' '+t.tile;
   session.requests[index]={...request,state};
   if(last===old&&session.ledger?.lastPlayer===seat&&session.ledger.lastDiscard===old.tile)session.ledger={...session.ledger,lastDiscard:t.tile};
-  marks.clear();return {was,state,pos,slot,index,tile:structuredClone(t),historical:true};
+  marks.clear();return {was,state,pos,slot,index,tile:structuredClone(t),historical:true,...(isRiichiUpgrade?{riichiUpgrade:true}:{})};
  }
  for(const k of marks.keys())if(!seen.has(k))marks.delete(k);
  return null;

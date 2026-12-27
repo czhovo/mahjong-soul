@@ -8,7 +8,7 @@ import {annotateDiscardRequests} from './discard-evidence.mjs';
 import {appendEvidence} from './background-evidence.mjs';
 import {verifyEngineBuild} from './engine-builds.mjs';
 import {initialLedger,applyPublicEvent,assertVisibleHand} from './hand-ledger.mjs';
-import {decisionMetrics,parseEngineInsights} from './decision-metrics.mjs';
+import {decisionMetrics,isDefenseRoute,parseEngineInsights} from './decision-metrics.mjs';
 import {missingOpenKongs,currentIndicators} from './verified-public-input.mjs';
 import {snapshotRecovery} from './snapshot-recovery.mjs';
 
@@ -29,12 +29,58 @@ export class TingfengSession {
     this.handId=randomUUID(); this.streamSeq=0;
     this._syncedPrefixJson=null; this._syncedPrefixLen=0; this._syncedExecutable=null;
     this._streamEnabled=!!this.enginePool;
+    this.opponentHandConstraints=undefined;
+    this._streamHasOpponentConstraints=false;
   }
   _prefixKey(requests){
-    return JSON.stringify(requests??[]);
+    return JSON.stringify((requests??[]).map(r=>{
+      if(!r||typeof r!=='object'||!('discardOriginEvidence' in r))return r;
+      const {discardOriginEvidence:_diag,...rest}=r;
+      return rest;
+    }));
+  }
+  _stripDiag(event){
+    if(!event||typeof event!=='object'||!('discardOriginEvidence' in event))return event;
+    const {discardOriginEvidence:_diag,...rest}=event;
+    return rest;
+  }
+  _cleanRequests(list){
+    return (list??[]).map(ev=>structuredClone(this._stripDiag(ev)));
+  }
+  _normalizedMatchContext(ctx=this.context){
+    if(!ctx||typeof ctx!=='object')return ctx??null;
+    return {
+      ...ctx,
+      return_points:ctx.return_points??GAME.returnPoints,
+      end_threshold_points:ctx.end_threshold_points??GAME.endPoints,
+      placement_bonuses:Array.isArray(ctx.placement_bonuses)?[...ctx.placement_bonuses]:[...GAME.placement],
+      room_tier:ctx.room_tier??'unknown',
+    };
   }
   _streamExe(){
     return this._syncedExecutable??this.executable;
+  }
+  _currentOpponentConstraints(ohc = this.opponentHandConstraints) {
+    if (!ohc || typeof ohc !== 'object') return null;
+    if (ohc.schema === 3 && ohc.mode === 'call_pause') {
+      return Array.isArray(ohc.evidence) && ohc.evidence.length > 0 ? structuredClone(ohc) : null;
+    }
+    if (ohc.schema === 2 && Array.isArray(ohc.constraints) && ohc.constraints.length > 0) {
+      return structuredClone(ohc);
+    }
+    return null;
+  }
+  _streamConstraintPatch(ohc = this.opponentHandConstraints) {
+    const cur = this._currentOpponentConstraints(ohc);
+    if (cur) {
+      this._streamHasOpponentConstraints = true;
+      return cur;
+    }
+    if (this._streamHasOpponentConstraints) {
+      this._streamHasOpponentConstraints = false;
+      return null;
+    }
+    return undefined;
   }
   syncStreamState(reason='state_sync',{ponder=true}={}){
     if(!this._streamEnabled||!this.requests.length)return;
@@ -43,18 +89,20 @@ export class TingfengSession {
     this._syncedPrefixJson=this._prefixKey(this.requests);
     this._syncedPrefixLen=this.requests.length;
     this._syncedExecutable=exe;
+    const cur=this._currentOpponentConstraints();
+    this._streamHasOpponentConstraints=!!cur;
     void this.enginePool.syncState(exe,{
-      handId:this.handId,seq:this.streamSeq,requests:structuredClone(this.requests),
-      matchContext:this.context,opponentHandConstraints:this.opponentHandConstraints?.schema===2?structuredClone(this.opponentHandConstraints):null,
+      handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
+      matchContext:this._normalizedMatchContext(),opponentHandConstraints:cur,
       ponder,
     }).catch(()=>{});
   }
   async endStreamHand(reason='hand_end'){
-    this._syncedPrefixJson=null;this._syncedPrefixLen=0;
+    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;
     if(this._streamEnabled)await this.enginePool.handEnd({reason});
   }
   async resetEngineSession({reason='new_hand',clearAll=true}={}){
-    this._syncedPrefixJson=null;this._syncedPrefixLen=0;
+    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;
     if(this.enginePool)await this.enginePool.resetSession({reason,clearAll});
   }
   async close({force=false}={}){
@@ -71,16 +119,19 @@ export class TingfengSession {
     if(!Number.isInteger(seat)||seat<0||seat>=GAME.players||hand.length!==13) throw Error('Invalid initial public state');
     if(typeof indicator!=='string'||!indicator.trim()||indicator.trim().split(/\s+/).some(t=>!/^(?:[WBT][0-9]|Z[1-7])$/.test(t)))throw Error('Dora indicators must use the frozen protocol string format');
     this.requests=[{state:`0 ${seat} ${round}`,validact:null},{handTiles:`1 ${hand.join(' ')}`,doraIndicators:indicator,validact:null}];
-    this.responses=['PASS','PASS']; this.context=context; this.pending=null; this.seat=seat;
+    this.responses=['PASS','PASS']; this.context=this._normalizedMatchContext(context); this.pending=null; this.seat=seat;
     this.ledger=initialLedger(seat,hand);
     this.opponentHandConstraints=undefined;
+    this.opponentKokushiThreat=false;
+    this.defenseManualNorth=false;
+    this._streamHasOpponentConstraints=false;
     this.currentDora=[];this.discardObservation=undefined;
     this.handId=randomUUID();this.streamSeq=1;
     this._syncedPrefixJson=this._prefixKey(this.requests);this._syncedPrefixLen=this.requests.length;this._syncedExecutable=this.executable;
     if(this._streamEnabled){
       void this.enginePool.handStart(this.executable,{
-        handId:this.handId,seq:this.streamSeq,requests:structuredClone(this.requests),
-        matchContext:this.context,ponder:true,
+        handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
+        matchContext:this._normalizedMatchContext(),ponder:true,
       }).catch(()=>{});
     }
   }
@@ -88,24 +139,34 @@ export class TingfengSession {
     if(this.pending)throw Error('Confirm or resolve pending action before recording another event');
     [event]=riichiEvents([event],this.requests);
     this.ledger=applyPublicEvent(this.ledger,event);
+    const prevPrefixKey=this._prefixKey(this.requests);
     this.requests.push(event); this.responses.push('PASS');
+    if(this.discardObservation){
+      this.requests=annotateDiscardRequests(this.requests,this.discardObservation);
+    }
     if(this._streamEnabled){
       const exe=this._streamExe();
-      this.streamSeq++;
-      this._syncedPrefixJson=this._prefixKey(this.requests);
-      this._syncedPrefixLen=this.requests.length;
-      void this.enginePool.pushEvents(exe,{
-        handId:this.handId,seq:this.streamSeq,events:[structuredClone(event)],
-        matchContext:this.context,ponder:true,
-      }).catch(()=>{});
+      const afterPrefixKey=this._prefixKey(this.requests.slice(0,-1));
+      if(afterPrefixKey!==prevPrefixKey||this._syncedPrefixJson!==prevPrefixKey){
+        this.syncStreamState('discard_origin_backfill',{ponder:true});
+      }else{
+        const latest=this.requests.at(-1);
+        this.streamSeq++;
+        this._syncedPrefixJson=this._prefixKey(this.requests);
+        this._syncedPrefixLen=this.requests.length;
+        void this.enginePool.pushEvents(exe,{
+          handId:this.handId,seq:this.streamSeq,events:[structuredClone(this._stripDiag(latest))],
+          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
+        }).catch(()=>{});
+      }
     }
   }
   restoreSnapshot(snapshot){
     if(this.ledger||this.requests.length||this.responses.length)throw Error('Snapshot initialization requires a new hand session');
     if(this.pending)throw Error('Cannot replace history with a pending mouse action');
     const restored=riichiEvents(structuredClone(snapshot.requests));
-    this.currentDora=currentIndicators(this.requests,null,this.currentDora);
     this.requests=restored;this.responses=this.requests.map(()=> 'PASS');
+    this.currentDora=currentIndicators(this.requests,null,this.currentDora);
     this.seat=snapshot.seat;this.ledger=initialLedger(snapshot.seat,snapshot.hand);
     // Restore the public discard anchor as well as the concealed hand.
     // Leaving lastPlayer null made reactionSpan reject every later frame.
@@ -117,14 +178,19 @@ export class TingfengSession {
     }
     this.snapshotBoundary={id:snapshot.frameId,actorCertain:snapshot.chronologyCertain===true,river:snapshot.boundaryRivers};
     this.estimatedHistory={frameId:snapshot.frameId,assumptions:snapshot.assumptions};
+    this.opponentHandConstraints=undefined;
+    this.opponentKokushiThreat=false;
+    this.defenseManualNorth=false;
+    this._streamHasOpponentConstraints=false;
+    this.context=this._normalizedMatchContext(this.context);
     this.handId=randomUUID();this.streamSeq=1;
     if(this._streamEnabled){
       this._syncedPrefixJson=this._prefixKey(this.requests);
       this._syncedPrefixLen=this.requests.length;
       this._syncedExecutable=this.executable;
       void this.enginePool.syncState(this.executable,{
-        handId:this.handId,seq:this.streamSeq,requests:structuredClone(this.requests),
-        matchContext:this.context,ponder:true,
+        handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
+        matchContext:this._normalizedMatchContext(),ponder:true,
       }).catch(()=>{});
     }
   }
@@ -138,17 +204,28 @@ export class TingfengSession {
     for(const event of events)ledger=applyPublicEvent(ledger,event);
     assertVisibleHand(ledger,visibleHand);
     this.ledger=ledger;
+    const prevLen=this.requests.length;
+    const prevPrefixKey=this._prefixKey(this.requests);
     this.requests.push(...events);
     this.responses.push(...transition.requests.map(()=> 'PASS'));
+    if(this.discardObservation){
+      this.requests=annotateDiscardRequests(this.requests,this.discardObservation);
+    }
     if(this._streamEnabled&&events.length){
       const exe=this._streamExe();
-      this.streamSeq++;
-      this._syncedPrefixJson=this._prefixKey(this.requests);
-      this._syncedPrefixLen=this.requests.length;
-      void this.enginePool.pushEvents(exe,{
-        handId:this.handId,seq:this.streamSeq,events:structuredClone(events),
-        matchContext:this.context,ponder:true,
-      }).catch(()=>{});
+      const afterPrefixKey=this._prefixKey(this.requests.slice(0,prevLen));
+      if(afterPrefixKey!==prevPrefixKey||this._syncedPrefixJson!==prevPrefixKey){
+        this.syncStreamState('discard_origin_backfill',{ponder:true});
+      }else{
+        const delta=this.requests.slice(prevLen).map(ev=>structuredClone(this._stripDiag(ev)));
+        this.streamSeq++;
+        this._syncedPrefixJson=this._prefixKey(this.requests);
+        this._syncedPrefixLen=this.requests.length;
+        void this.enginePool.pushEvents(exe,{
+          handId:this.handId,seq:this.streamSeq,events:delta,
+          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
+        }).catch(()=>{});
+      }
     }
   }
   reconcileVisibleHand(visible,{frameId}={}) {
@@ -192,27 +269,44 @@ export class TingfengSession {
         input.north_count_recovery={frame:this.discardObservation.id,recorded,observed:stock.count,history_order_estimated:true};
       }
       const r=this.discardObservation?.round;
-      input.match_context={...this.context,return_points:GAME.returnPoints,end_threshold_points:GAME.endPoints,placement_bonuses:[...GAME.placement]};
+      input.match_context=this._normalizedMatchContext(this.context)??{return_points:GAME.returnPoints,end_threshold_points:GAME.endPoints,placement_bonuses:[...GAME.placement],room_tier:'unknown'};
       if(Number.isInteger(r?.wind)&&Number.isInteger(r?.hand_number?.value)){
         input.match_context.hand_index=GAME.players*r.wind+r.hand_number.value;
         input.match_context.remaining_scheduled_hands=remainingHands(r.wind,r.hand_number.value);
         input.match_context.is_last_scheduled_hand=input.match_context.remaining_scheduled_hands===1;
         Object.assign(input.match_context,extensionFlags(r.wind,r.hand_number.value));
       }
+      if(this.context)this.context=structuredClone(input.match_context);
     }else if(input.match_context){
+      input.match_context=this._normalizedMatchContext(input.match_context);
       const r=this.discardObservation?.round;
       if(Number.isInteger(r?.wind)&&Number.isInteger(r?.hand_number?.value)){
-        input.match_context={...input.match_context,...extensionFlags(r.wind,r.hand_number.value)};
+        const rem=remainingHands(r.wind,r.hand_number.value);
+        const ext=extensionFlags(r.wind,r.hand_number.value);
+        input.match_context={...input.match_context,remaining_scheduled_hands:rem,is_last_scheduled_hand:rem===1,...ext};
       }
+      if(this.context)this.context=structuredClone(input.match_context);
     }
     assertVisibleHand(nextLedger,visibleHand);
-    const manualNorth=this.kokushiRoute?.active===true;
+    const selfRiichi=input.requests.some(r=>typeof r?.state==='string'&&r.state.startsWith(`3 ${this.seat} LIZHI `));
+    const manualNorth=this.kokushiRoute?.active===true||(GAME.sanma&&!selfRiichi&&(this.opponentKokushiThreat===true||this.defenseManualNorth===true));
     const policy=decisionPolicy(event,input.match_context,this.seat,this.discardObservation,input.requests,visibleHand,this.kokushiRoute);
     event=policy.request;
     input.requests[input.requests.length-1]=event;
     input.requests=annotateDiscardRequests(input.requests,this.discardObservation);
-    if(this.opponentHandConstraints?.schema===2)
-      input.opponent_hand_constraints=structuredClone(this.opponentHandConstraints);
+    // Persist newly backfilled discard origins into session history so later
+    // decisions reuse them instead of triggering repeated state_sync calls.
+    if(!reuseObserved&&input.requests.length-1===this.requests.length){
+      for(let i=0;i<this.requests.length;i++){
+        const prev=this.requests[i],next=input.requests[i];
+        if(typeof next?.playDrawnTile==='boolean'&&typeof prev?.playDrawnTile!=='boolean'){
+          this.requests[i]={...prev,playDrawnTile:next.playDrawnTile,...(next.discardOriginEvidence?{discardOriginEvidence:next.discardOriginEvidence}:{})};
+        }
+      }
+    }
+    const activeConstraints=this._currentOpponentConstraints();
+    if(activeConstraints)
+      input.opponent_hand_constraints=activeConstraints;
     const started=Date.now();
     let metrics,telemetry,callSearch,insights;
     input.call_search={schema:1,id:randomUUID(),mode:"continue_after_call"};
@@ -225,24 +319,31 @@ export class TingfengSession {
     const runExchange=async()=>{
       const opts={signal,onPhaseStart:()=>this.searchBudget?.beginSearch?.(),onPhaseEnd:()=>this.searchBudget?.endSearch?.()};
       if(!this._streamEnabled)return this.exchange(executable,input,opts);
-      const prefix=input.requests.slice(0,-1);
-      const ev=input.requests.at(-1);
+      const prefix=this._cleanRequests(input.requests.slice(0,-1));
+      const ev=structuredClone(this._stripDiag(input.requests.at(-1)));
       const prefixKey=this._prefixKey(prefix);
       if(this._syncedExecutable!==executable||this._syncedPrefixJson!==prefixKey){
         this.streamSeq++;
         await this.enginePool.syncState(executable,{
           handId:this.handId,seq:this.streamSeq,requests:prefix,
-          matchContext:input.match_context,opponentHandConstraints:input.opponent_hand_constraints??null,
+          matchContext:input.match_context,opponentHandConstraints:null,
           ponder:false,
         });
+        this._streamHasOpponentConstraints=false;
         this._syncedExecutable=executable;
         this._syncedPrefixJson=prefixKey;
         this._syncedPrefixLen=prefix.length;
+      }else if(this._streamHasOpponentConstraints&&!activeConstraints){
+        await this.enginePool.pushEvents(executable,{
+          handId:this.handId,seq:this.streamSeq,events:[],
+          opponentHandConstraints:null,ponder:false,
+        });
+        this._streamHasOpponentConstraints=false;
       }
       return this.enginePool.decideStream(executable,{
         handId:this.handId,seq:this.streamSeq,prefixRequests:prefix,event:ev,reuseObserved:false,
         matchContext:input.match_context,opponentHandConstraints:input.opponent_hand_constraints??null,
-        callSearch:input.call_search,fallbackRequests:input.requests,
+        callSearch:input.call_search,fallbackRequests:this._cleanRequests(input.requests),
       },opts);
     };
     const output=await runExchange().then(result=>{
@@ -261,6 +362,8 @@ export class TingfengSession {
       telemetry=result.output.telemetry??parseDecisionTelemetry(result.stderr,original);
       metrics=decisionMetrics(result.stderr,response,input,original);
       insights=parseEngineInsights(result.stderr,response,original);
+      if(GAME.sanma&&insights?.opponentKokushi?.threat===true)this.opponentKokushiThreat=true;
+      if(GAME.sanma&&!selfRiichi&&isDefenseRoute(metrics,telemetry))this.defenseManualNorth=true;
       const isCall=kind==='CHI'||kind==='PENG';
       const nonEmpty=arr=>Array.isArray(arr)&&arr.length>0;
       const rawReasons=isCall&&policy.isClosed!==false
@@ -290,7 +393,10 @@ export class TingfengSession {
     const parts=output.response.split(/\s+/);
     if((parts[0]==='PLAY'||parts[0]==='LIZHI')&&!visibleHand.includes(parts[1]))throw Error('Bot discard absent from visible hand');
     const pending={input,output,metrics,telemetry,insights,searchSeconds,executable,visibleHand:[...visibleHand],ledger:nextLedger,elapsedMs:Date.now()-started,observedAt:new Date().toISOString(),verified:false,estimatedHistory:this.estimatedHistory??null};
-    if(manualNorth&&output.response==='KITA Z4')pending.singleNorth=true;
+    if((manualNorth||(GAME.sanma&&!selfRiichi&&(this.opponentKokushiThreat===true||this.defenseManualNorth===true)))&&output.response==='KITA Z4'){
+      pending.singleNorth=true;
+      if(this.kokushiRoute?.active===true)pending.requireSpareNorth=true;
+    }
     appendEvidence(`${this.directory}/decisions.jsonl`,JSON.stringify(pending)+'\n');
     if(callSearch)pending.callSearch=callSearch;
     this.pending=pending;
@@ -317,13 +423,13 @@ export class TingfengSession {
     const prevLen=this._syncedPrefixLen;
     if(this._syncedExecutable===exe&&prevLen>0&&this.requests.length>prevLen&&
        this._prefixKey(this.requests.slice(0,prevLen))===this._syncedPrefixJson){
-      const delta=this.requests.slice(prevLen);
+      const delta=this._cleanRequests(this.requests.slice(prevLen));
       this.streamSeq++;
       this._syncedPrefixJson=fullKey;
       this._syncedPrefixLen=this.requests.length;
       void this.enginePool.pushEvents(exe,{
-        handId:this.handId,seq:this.streamSeq,events:structuredClone(delta),
-        matchContext:this.context,ponder:true,
+        handId:this.handId,seq:this.streamSeq,events:delta,
+        matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
       }).catch(()=>{});
     }else{
       this._syncedExecutable=exe;

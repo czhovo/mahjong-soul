@@ -4,7 +4,8 @@ import {validateMeld} from './meld-state.mjs';
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 export function callSpan(decision,before,after,{actor,oldMelds,newMelds}){
  const confirmation=verifyDiscard(decision,before,after),a=before.round,b=after.round;
- if(confirmation.nextDraw||a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||!equal(a.counters,b.counters))throw Error('Unaccounted round or own draw');
+ const sticksRegressed=Number.isInteger(a.counters?.riichi_sticks)&&Number.isInteger(b.counters?.riichi_sticks)&&b.counters.riichi_sticks<a.counters.riichi_sticks;
+ if(confirmation.nextDraw||a.wind!==b.wind||a.hand_number.value!==b.hand_number.value||a.counters?.honba!==b.counters?.honba||sticksRegressed)throw Error('Unaccounted round or own draw');
  if(!a.seat_identity.verified||!b.seat_identity.verified||!equal(a.seat_identity.seats,b.seat_identity.seats))throw Error('Unknown seats');
  const seats=a.seat_identity.seats,caller=seats[actor],rest=newMelds.map(validateMeld);
  if(!Number.isInteger(caller)||caller===seats.self)throw Error('Opponent caller required');

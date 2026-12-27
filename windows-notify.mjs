@@ -331,8 +331,8 @@ export function parseWinScreenshotInfo(pathOrName) {
   const name = pathOrName.split(/[\\/]/).at(-1);
   if (!name || /_终局_/.test(name)) return null;
   const account = extractAccountFromFilename(name);
-  // Pattern 1: <stamp>[_[<account>]]_<han>番<fu>符<points>点[_<yakuSuffix>].png
-  const regular = /_(\d+|未识别)番(\d+|未识别)符(\d+|未识别)点(?:_([^_]+))?\.png$/.exec(name);
+  // Pattern 1: <stamp>[_[<account>]]_<han>番<fu>符<points>点[_<yakuSuffix>][.png]
+  const regular = /_(\d+|未识别)番(\d+|未识别)符(\d+|未识别)点(?:_([^_]+?))?(?:\.png)?$/.exec(name);
   if (regular) {
     const han = /^\d+$/.test(regular[1]) ? Number(regular[1]) : null;
     const fu = /^\d+$/.test(regular[2]) ? Number(regular[2]) : null;
@@ -340,14 +340,14 @@ export function parseWinScreenshotInfo(pathOrName) {
     const yakuSuffix = regular[4] ? regular[4].trim() : '';
     return {han, fu, points, yakuman: null, yakumanLabel: null, yakuSuffix, ...(account ? {account} : {})};
   }
-  // Pattern 2: <stamp>[_[<account>]]_<points>点_<label>_<yakuSuffix>.png
-  const yakumanWithYaku = /_(\d+|未识别)点_((?:(?:[两三四五六]|\d+)倍)?役满)_([^_]+)\.png$/.exec(name);
+  // Pattern 2: <stamp>[_[<account>]]_<points>点_<label>_<yakuSuffix>[.png]
+  const yakumanWithYaku = /_(\d+|未识别)点_((?:(?:[两三四五六]|\d+)倍)?役满)_([^_]+?)(?:\.png)?$/.exec(name);
   if (yakumanWithYaku) {
     const points = /^\d+$/.test(yakumanWithYaku[1]) ? Number(yakumanWithYaku[1]) : null;
     return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanWithYaku[2], yakuSuffix: yakumanWithYaku[3].trim(), ...(account ? {account} : {})};
   }
-  // Pattern 3: <stamp>[_[<account>]]_<label><points>点.png
-  const yakumanPlain = /_((?:(?:[两三四五六]|\d+)倍)?役满)(\d+|未识别)点\.png$/.exec(name);
+  // Pattern 3: <stamp>[_[<account>]]_<label><points>点[.png]
+  const yakumanPlain = /_((?:(?:[两三四五六]|\d+)倍)?役满)(\d+|未识别)点(?:\.png)?$/.exec(name);
   if (yakumanPlain) {
     const points = /^\d+$/.test(yakumanPlain[2]) ? Number(yakumanPlain[2]) : null;
     return {han: null, fu: null, points, yakuman: 1, yakumanLabel: yakumanPlain[1], yakuSuffix: '', ...(account ? {account} : {})};
@@ -403,34 +403,7 @@ export function formatSettlementSummary(result, context, positions = GAME.positi
   return parts.join(' / ');
 }
 
-function isLikelyExhaustiveDraw(deltas, players, remaining = null) {
-  if (!Array.isArray(deltas) || deltas.length < 2) return false;
-  const pos = deltas.filter(d => d > 0);
-  const neg = deltas.filter(d => d < 0);
-  if (pos.length === 0 && neg.length === 0) return true;
-  const maxPos = pos.length ? Math.max(...pos) : 0;
-  const maxNegAbs = neg.length ? Math.max(...neg.map(d => -d)) : 0;
-  // Standard exhaustive tenpai payment patterns (with or without riichi sticks).
-  if (players === 4) {
-    if (pos.length === 2 && neg.length === 2 && pos.every(d => d === 1500) && neg.every(d => d === -1500)) return true;
-    if (pos.length === 3 && neg.length === 1 && pos.every(d => d === 1000) && neg[0] === -3000) return true;
-    if (remaining === 0 && pos.length === 1 && pos[0] === 3000 && neg.length === 3 && neg.every(d => d === -1000)) return true;
-    if (remaining === 0 && pos.length >= 1 && maxPos <= 3000 && maxNegAbs <= 4000 && pos.every(d => d <= 3000)) return true;
-  } else if (players === 3) {
-    if (pos.length === 2 && neg.length === 1 && pos.every(d => d === 1000) && neg[0] === -2000) return true;
-    if (remaining === 0 && pos.length === 1 && pos[0] === 2000 && neg.length === 2 && neg.every(d => d === -1000)) return true;
-    if (remaining === 0 && pos.length >= 1 && maxPos <= 2000 && maxNegAbs <= 3000 && pos.every(d => d <= 2000)) return true;
-  }
-  return false;
-}
-
-export function formatHandOutcomeLabel({
-  result = null,
-  context = null,
-  ownWin = null,
-  remaining = null,
-  positions = GAME.positions,
-} = {}) {
+function extractScoreDeltas(result, context, positions = GAME.positions) {
   const selfSeat = result?.seats?.self;
   const hasDeltas = Boolean(
     result?.scores
@@ -439,38 +412,71 @@ export function formatHandOutcomeLabel({
     && !context?.estimated
     && Number.isInteger(selfSeat),
   );
-  const deltas = hasDeltas
-    ? positions
-      .map(pos => result.seats[pos])
-      .filter(seat => Number.isInteger(seat))
-      .map(seat => {
-        const after = result.scores[seat];
-        const before = context.scores[seat];
-        return Number.isInteger(after) && Number.isInteger(before) ? after - before : null;
-      })
-    : [];
-  const allDeltasValid = hasDeltas && deltas.length >= 2 && deltas.every(Number.isInteger);
-  const selfDelta = allDeltasValid ? result.scores[selfSeat] - context.scores[selfSeat] : null;
+  if (!hasDeltas) return {valid: false, deltas: [], selfDelta: null};
+  const seats = positions.map(pos => result.seats[pos]).filter(seat => Number.isInteger(seat));
+  if (seats.length < 2 || !seats.includes(selfSeat)) {
+    return {valid: false, deltas: [], selfDelta: null};
+  }
+  const deltas = [];
+  let selfDelta = null;
+  for (const seat of seats) {
+    const after = result.scores[seat];
+    const before = context.scores[seat];
+    if (!Number.isInteger(after) || !Number.isInteger(before)) {
+      return {valid: false, deltas: [], selfDelta: null};
+    }
+    const delta = after - before;
+    deltas.push(delta);
+    if (seat === selfSeat) selfDelta = delta;
+  }
+  return {valid: true, deltas, selfDelta};
+}
 
+export function classifyHandOutcome({
+  result = null,
+  context = null,
+  ownWin = null,
+  otherWinType = null,
+  selfRiichi = false,
+  positions = GAME.positions,
+} = {}) {
+  // 1) Own win settlement observed
+  if (ownWin) return 'own_win';
+  // 2) Opponent tsumo observed
+  if (otherWinType === 'tsumo') return null;
+  // 3) Opponent ron observed
+  if (otherWinType === 'ron') {
+    const {valid, deltas, selfDelta} = extractScoreDeltas(result, context, positions);
+    if (!valid) return null;
+    if (!selfRiichi && selfDelta < 0) return 'deal_in';
+    const pos = deltas.filter(d => d > 0);
+    if (selfRiichi && (selfDelta < -1000 || (selfDelta === -1000 && pos.length === 1 && pos[0] === 1000))) {
+      return 'deal_in';
+    }
+    return null;
+  }
+  // 4) All other cases (draws, etc.)
+  return null;
+}
+
+export function formatHandOutcomeLabel({
+  result = null,
+  context = null,
+  ownWin = null,
+  otherWinType = null,
+  selfRiichi = false,
+  positions = GAME.positions,
+} = {}) {
+  const {valid, selfDelta} = extractScoreDeltas(result, context, positions);
   if (ownWin) {
-    const pts = Number.isInteger(selfDelta) && selfDelta > 0
+    const pts = valid && selfDelta > 0
       ? selfDelta
       : (Number.isInteger(ownWin.points) ? ownWin.points : selfDelta);
     return Number.isInteger(pts) ? `和牌${formatSigned(pts)}` : '和牌';
   }
-  if (!allDeltasValid) return '';
-
-  const players = deltas.length;
-  const exhaustive = isLikelyExhaustiveDraw(deltas, players, remaining);
-  const pos = deltas.filter(d => d > 0);
-  const neg = deltas.filter(d => d < 0);
-
-  if (!exhaustive && selfDelta > 0) {
-    return `和牌${formatSigned(selfDelta)}`;
-  }
-  if (!exhaustive && selfDelta < 0 && neg.length === 1 && pos.length >= 1) {
-    return `放铳${formatSigned(selfDelta)}`;
-  }
+  const outcome = classifyHandOutcome({result, context, ownWin, otherWinType, selfRiichi, positions});
+  if (outcome === 'own_win') return `和牌${formatSigned(selfDelta)}`;
+  if (outcome === 'deal_in') return `放铳${formatSigned(selfDelta)}`;
   return '';
 }
 
@@ -478,7 +484,7 @@ export function extractMatchResultInfo(frameOrPageOrPath) {
   if (!frameOrPageOrPath) return null;
   if (typeof frameOrPageOrPath === 'string') {
     const name = frameOrPageOrPath.split(/[\\/]/).at(-1) ?? '';
-    const m = /_终局_第([^_]+)名_([^_]+)点_PT([^_]+)\.png$/.exec(name);
+    const m = /_终局_第([^_]+)名_([^_]+)点_PT([^_]+?)(?:\.png)?$/.exec(name);
     if (!m) return null;
     const rank = /^\d+$/.test(m[1]) ? Number(m[1]) : null;
     const points = /^-?\d+$/.test(m[2]) ? Number(m[2]) : null;
@@ -526,10 +532,20 @@ const TRANSIENT_BLOCKED_PATTERNS = [
   /等待理牌/,
   /waiting_hand_sort/i,
   /waiting_win_settlement/i,
+  /waiting_round_frame/i,
+  /局次信息持续未读出/,
   /auto_win_waiting/i,
   /等待和牌|等待自摸|等待荣和|等待结算|等待自动和牌/,
   /等待自动拔北后的补摸|等待连续拔北后的补摸|waiting_auto_kita|waiting_dama_north/i,
 ];
+
+function isSettlementTransitionFrame(frame) {
+  if (!frame || typeof frame !== 'object') return false;
+  if (['own-win-settlement', 'other-win-settlement', 'match-result'].includes(frame.result_page?.kind)) return true;
+  if (frame.settlement?.complete === true) return true;
+  if (frame.terminal_phase?.name === 'match_end') return true;
+  return false;
+}
 
 export function isTransientBlockedReason(reason) {
   if (typeof reason !== 'string' || !reason.trim()) return false;
@@ -547,6 +563,8 @@ export class WindowsNotifier {
     closer = closeWindowsToast,
     isBackground = null,
     onBlocked = null,
+    onBlockedActivity = null,
+    onProgress = null,
     appTitle = GAME.sanma ? '听风执牌（三麻）' : '听风执牌（四麻）',
   } = {}) {
     this.enabled = enabled && process.env.MAJSOUL_DISABLE_NOTIFICATIONS !== '1';
@@ -558,6 +576,8 @@ export class WindowsNotifier {
     this.closer = closer;
     this.isBackground = isBackground;
     this.onBlocked = onBlocked;
+    this.onBlockedActivity = onBlockedActivity;
+    this.onProgress = onProgress;
     this.appTitle = appTitle;
     this.sentHands = new Set();
     this.sentMatches = new Set();
@@ -576,6 +596,9 @@ export class WindowsNotifier {
 
   scheduleBlocked({reason, key, frame = null, hwnd = null}) {
     if (isTransientBlockedReason(reason)) return false;
+    if (typeof this.onBlockedActivity === 'function') {
+      try { this.onBlockedActivity({reason, key: key ?? `blocked:${reason}`, frame, hwnd}); } catch {}
+    }
     if (this.blockedDelayMs <= 0) {
       return this.notifyBlocked({reason, key, frame, hwnd});
     }
@@ -653,6 +676,8 @@ export class WindowsNotifier {
     result = null,
     context = null,
     ownWin = null,
+    otherWinType = null,
+    selfRiichi = false,
     remaining = null,
     summary = '',
     frame = null,
@@ -662,7 +687,7 @@ export class WindowsNotifier {
     let title;
     let bodyLines;
     if (result?.scores && result?.seats) {
-      const outcome = formatHandOutcomeLabel({result, context, ownWin, remaining});
+      const outcome = formatHandOutcomeLabel({result, context, ownWin, otherWinType, selfRiichi});
       title = outcome ? `${roundLabel} · ${outcome}` : roundLabel;
       const winText = formatOwnWinInfo(ownWin);
       const scoresText = formatSettlementSummary(result, context);
@@ -720,6 +745,9 @@ export class WindowsNotifier {
       frame,
       hwnd,
     });
+    if (typeof this.onBlockedActivity === 'function' && !isTransientBlockedReason(reason)) {
+      try { this.onBlockedActivity({reason, key: dedupeKey, frame, hwnd}); } catch {}
+    }
     if (typeof this.onBlocked === 'function' && !isTransientBlockedReason(reason)) {
       const ts = this.now();
       const prev = this.blockedHookCooldowns.get(dedupeKey);
@@ -750,6 +778,9 @@ export class WindowsNotifier {
       'observed_own_kita_discard',
     ].includes(event.kind)) {
       this.cancelPendingBlockedNotifications();
+      if (typeof this.onProgress === 'function') {
+        try { this.onProgress({kind: event.kind, frame, hwnd}); } catch {}
+      }
       return false;
     }
     if (event.kind === 'verified_unchanged_discard_retry' && (event.retryCount ?? 0) >= 2) {
@@ -801,7 +832,7 @@ export class WindowsNotifier {
       });
     }
     if (event.kind === 'evidence_blocked') {
-      if (isTransientBlockedReason(event.reason)) return false;
+      if (isTransientBlockedReason(event.reason) || isSettlementTransitionFrame(frame)) return false;
       return this.scheduleBlocked({
         reason: `持续未推进：${event.reason ?? '局面识别阻塞'}`,
         key: `blocked:evidence:${event.reason ?? ''}`,
@@ -812,6 +843,9 @@ export class WindowsNotifier {
     if (event.kind === 'auto_win_idle_until_next_round') {
       // Always wait silently for settlement/next round without emitting a blocked notification.
       this.cancelPendingBlockedNotifications();
+      if (typeof this.onProgress === 'function') {
+        try { this.onProgress({kind: event.kind, frame, hwnd}); } catch {}
+      }
       return false;
     }
     if (event.kind === 'next_opening_blocked') {
@@ -835,6 +869,9 @@ export class WindowsNotifier {
 
   resetMatch() {
     this.cancelPendingBlockedNotifications();
+    if (typeof this.onProgress === 'function') {
+      try { this.onProgress({kind: 'reset_match'}); } catch {}
+    }
     this.matchSeq++;
     this.sentHands.clear();
     this.cooldowns.clear();

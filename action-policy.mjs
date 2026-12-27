@@ -194,6 +194,7 @@ function permitted(response,actions,policy={}){
   const [,called,a,b,discard]=parts;
   if(policy.calledTile&&called!==policy.calledTile)return false;
   if(Array.isArray(policy.hand)){
+   if(kind==='PENG'&&policy.hand.filter(t=>normTile(t)===normTile(called)).length!==2)return false;
    const combos=callCombinations(policy.hand,kind,called);
    if(!combos.some(pair=>samePair(pair,[a,b])))return false;
    if(discard){
@@ -229,7 +230,6 @@ export function decisionPolicy(event,context,seat,frame,history,hand,route){
   return true;
  });
  const ownPassFallback=ownDraw&&actions.some(a=>kindOf(a)==='PASS')&&!actions.some(a=>kindOf(a)==='PLAY');
- if(route)actions=route.filter(actions,hand,event);
 
  const {known:ownMeldsKnown,groups:ownMelds}=resolveOwnMelds(frame,history,seat);
  const facts=collectPublicFacts(event,frame,history,hand,ownMelds,seat);
@@ -248,6 +248,11 @@ export function decisionPolicy(event,context,seat,frame,history,hand,route){
   restExact=true;
  }
  const stockUsed=kans+northCount;
+ if(route){
+  const drawForRoute=ownDraw?stateWords[1]:null;
+  const kitaAllowedForRoute=!GAME.sanma?false:(hand.includes('Z4')&&!(Number.isInteger(rest)&&rest<1)&&stockUsed<8&&(!locked||drawForRoute==='Z4'));
+  actions=route.filter(actions,hand,event,{kitaAllowed:kitaAllowedForRoute});
+ }
  let calledTile=null;
  let kanReferenceShanten=null;
  const kanAfterShanten=new Map();
@@ -279,6 +284,8 @@ export function decisionPolicy(event,context,seat,frame,history,hand,route){
    }
    if(k==='PENG'){
     if(callBlocked)return false;
+    const calledNorm=normTile(calledTile);
+    if(hand.filter(t=>normTile(t)===calledNorm).length!==2)return false;
     return callCombinations(hand,'PENG',calledTile).length>0;
    }
    return k==='PASS';

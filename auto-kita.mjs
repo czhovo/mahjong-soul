@@ -1,9 +1,39 @@
 // Both a North decision and confirmed riichi can enable the fifth toolbar switch.
+import {GAME} from './game-rules.mjs';
 import {toolbarPoint} from './toolbar-point.mjs';
+
+export function isManualNorthOnly(adapter,{riichi=false}={}){
+ if(adapter?.kokushiRoute?.active)return true;
+ if(riichi)return false;
+ return Boolean(adapter?.opponentKokushiThreat===true||adapter?.defenseManualNorth===true);
+}
+
+export function resetOpponentKokushiThreat(adapter){
+ if(!adapter)return;
+ adapter.opponentKokushiThreat=false;
+ adapter.defenseManualNorth=false;
+ delete adapter.opponentKokushiToggle;
+}
+
+export async function disableAutoNorthIfNeeded(frame,adapter,{riichi=false}={}){
+ if(!GAME.sanma||!isManualNorthOnly(adapter,{riichi}))return false;
+ if(adapter.kokushiRoute?.active)return adapter.kokushiRoute.disableAutoNorth(frame,adapter);
+ if(!frame?.auto_kita?.verified||!frame.auto_kita.enabled)return false;
+ const st=adapter.opponentKokushiToggle??={at:null,frame:null};
+ const fresh=Number.isFinite(frame.captureStartedMono)?frame.captureStartedMono>st.at:frame.id!==st.frame;
+ if(st.at==null||(fresh&&performance.now()-st.at>1200)){
+  st.at=performance.now();st.frame=frame.id;
+  await adapter.sendClick(frame,toolbarPoint(frame,'kita3'),'toggle');
+  delete adapter.autoKitaOutput;
+ }
+ return true;
+}
+
 export class AutoKita {
  async update(frame,adapter,{riichiConfirmed=false,kitaDecision=false,allowKokushiFallback=false}={}){
   this.confirmedNow=false;
   this.receipt=null;
+  if(!riichiConfirmed&&(adapter.opponentKokushiThreat===true||adapter.defenseManualNorth===true))return false;
   if(adapter.kokushiRoute?.active&&!allowKokushiFallback)return false;
   if(!kitaDecision&&!adapter.autoKitaOutput?.requested&&!(riichiConfirmed&&
      (frame.auto_win?.verified?frame.auto_win.enabled:adapter.autoWinOutput?.sentAt!=null)))return false;
@@ -45,6 +75,21 @@ export class AutoKita {
   state.sentAt=performance.now();state.confirmed=false;state.onFrames=0;state.lastOnFrame=null;state.offFrames=0;state.unverifiedFrames=0;state.lastUnverifiedFrame=null;state.lastFrame=frame.id;
   return true;
  }
+}
+
+export function requestAutoKita(adapter){
+ if(!adapter||isManualNorthOnly(adapter))return null;
+ const state=adapter.autoKitaOutput??={sentAt:null,confirmed:false,onFrames:0,lastOnFrame:null,offFrames:0,lastFrame:null,unverifiedFrames:0,lastUnverifiedFrame:null};
+ state.requested=true;
+ return state;
+}
+
+export function noteManualKitaClick(adapter,frame,now=performance.now()){
+ const state=adapter.autoKitaOutput??={sentAt:null,confirmed:false,onFrames:0,lastOnFrame:null,offFrames:0,lastFrame:null,unverifiedFrames:0,lastUnverifiedFrame:null};
+ state.sentAt=now;
+ state.offFrames=0;
+ state.lastFrame=frame?.id??null;
+ return state;
 }
 
 export async function applyKitaDecision(frame,adapter,{allowKokushiFallback=false}={}){

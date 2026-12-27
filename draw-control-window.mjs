@@ -27,7 +27,7 @@ export function hasActionButton(controls, kind) {
   return false;
 }
 
-export function missingControlsForValidact(validact, controls, {skipKita = false} = {}) {
+export function missingControlsForValidact(validact, controls, {skipKita = false, requirePass = false} = {}) {
   const missing = [];
   const seen = new Set();
   for (const raw of String(validact ?? '').split(',')) {
@@ -37,6 +37,7 @@ export function missingControlsForValidact(validact, controls, {skipKita = false
     seen.add(kind);
     if (!hasActionButton(controls, kind)) missing.push(kind);
   }
+  if (requirePass && !hasActionButton(controls, 'PASS')) missing.push('PASS');
   return missing;
 }
 
@@ -131,14 +132,26 @@ export function resolveOwnDrawExecution(decision, windowControls, {
   draw = null,
   autoKitaEnabled = false,
   singleNorth = false,
+  riichiKongOnly = false,
+  otherKitaBlockingAction = false,
 } = {}) {
   const requested = String(decision?.output?.response ?? '').trim();
   const parts = requested.split(/\s+/);
   const kind = parts[0];
+  const isRiichiKong = riichiKongOnly || Boolean(locked && /(?:^|,)ANGANG\b/.test(String(validact ?? '')));
+  if (isRiichiKong && kind === 'PLAY') {
+    return {mode: 'pass_for_play', requested, controls: structuredClone(windowControls)};
+  }
   if (!BUTTON_ACTIONS.has(kind)) {
     return {mode: 'direct', requested};
   }
   if (kind === 'KITA') {
+    const hasOtherCandidate = otherKitaBlockingAction
+      || /(?:^|,)(?:LIZHI|ANGANG|BUGANG|GANG|KYUSHU)\b/.test(String(validact ?? ''))
+      || Boolean(windowControls && (windowControls.LIZHI || windowControls.ANGANG || windowControls.BUGANG || windowControls.GANG || windowControls.KYUSHU || windowControls.TSUMO || windowControls.HU));
+    if (!singleNorth && hasOtherCandidate) {
+      return {mode: 'manual_kita', requested, controls: structuredClone(windowControls)};
+    }
     if (autoKitaEnabled) {
       return {mode: 'auto_kita_active', requested};
     }
@@ -150,7 +163,17 @@ export function resolveOwnDrawExecution(decision, windowControls, {
     if (hasActionButton(windowControls, kind)) {
       return {mode: 'button', requested, controls: structuredClone(windowControls)};
     }
-    return {mode: 'auto_kita', requested, reason: '单次拔北未识别到拔北按钮，退化为开启自动拔北'};
+    // Kokushi route must NEVER fall back to auto-kita (would extract all north tiles).
+    const legalPlayTiles = legalPlayTilesFromValidact(validact, hand, {locked, draw}).filter(t => t !== 'Z4');
+    if (legalPlayTiles.length) {
+      return {
+        mode: 'degrade_play',
+        requested,
+        actual: `PLAY ${legalPlayTiles[0]}`,
+        reason: '国士路线单次拔北未识别到拔北按钮，禁止开启自动拔北，安全退化为合法普通弃牌',
+      };
+    }
+    return {mode: 'button', requested, controls: structuredClone(windowControls)};
   }
   if (hasActionButton(windowControls, kind)) {
     return {mode: 'button', requested, controls: structuredClone(windowControls)};
@@ -167,6 +190,15 @@ export function resolveOwnDrawExecution(decision, windowControls, {
   if (kind === 'ANGANG' || kind === 'BUGANG') {
     const actual = bestRankedPlay(decision, legalPlayTiles);
     if (!actual) throw Object.assign(Error(`${kind} 无按钮退化失败：缺少合法弃牌候选`), {code: 'DEGRADE_NO_LEGAL_PLAY'});
+    if (isRiichiKong && kind === 'ANGANG') {
+      return {
+        mode: 'degrade_pass',
+        requested,
+        actual,
+        controls: structuredClone(windowControls),
+        reason: '立直后暗杠窗口未识别到杠按钮，改为点击跳过按钮完成摸切',
+      };
+    }
     return {mode: 'degrade_play', requested, actual, reason: `整个决策窗口未识别到${kind === 'ANGANG' ? '暗杠' : '加杠'}按钮，退化为最优合法弃牌`};
   }
   return {mode: 'direct', requested};

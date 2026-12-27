@@ -24,5 +24,6 @@ export function visibleContext(frame,metadata){
   if(!Number.isInteger(context.honba)||context.honba<0||
     !Number.isInteger(context.riichi_sticks)||context.riichi_sticks<0)
     throw Error('Honba and deposits must be observed');
-  return {...context,scores,riichi_sticks:points.riichi_sticks,point_source:points.source,source:`visible-frame:${frame.id}`};
+  return {...context,scores,riichi_sticks:points.riichi_sticks,point_source:points.source,source:`visible-frame:${frame.id}`,
+    ...(typeof metadata.roomTier==='string'&&metadata.roomTier?{room_tier:metadata.roomTier}:{})};
 }

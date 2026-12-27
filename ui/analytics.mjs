@@ -3,6 +3,7 @@ import {dirname, join, resolve, extname, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseWinScreenshotInfo, extractAccountFromFilename} from '../windows-notify.mjs';
 import {firstOpenReasonLabels} from '../terminal-log.mjs';
+import {normalizeOpponentBeliefs} from './live-analysis.mjs';
 
 const UI_DIR = dirname(fileURLToPath(import.meta.url));
 const YONMA_ROOT = resolve(UI_DIR, '..');
@@ -807,6 +808,10 @@ function summarizeDecisionRecord(rec, idx, game = 'yonma') {
   const t = rec?.telemetry ?? {};
   const players = game === 'sanma' ? 3 : 4;
   const table = reconstructTableFromRequests(requests, players, t.selected_current_p_ron_by_seat);
+  const {beliefActive, beliefs: opponentBeliefs} = normalizeOpponentBeliefs(t, {
+    selfSeat: table?.selfSeat ?? 0,
+    players,
+  });
 
   return {
     index: idx + 1,
@@ -819,6 +824,8 @@ function summarizeDecisionRecord(rec, idx, game = 'yonma') {
     validact: lastReq?.validact ?? '',
     response: rec?.output?.response ?? '',
     firstOpenReasons: topReasons,
+    beliefActive,
+    opponentBeliefs,
     metrics: {
       value: Number.isFinite(rec?.metrics?.value) ? Number(rec.metrics.value.toFixed(1)) : null,
       off: Number.isFinite(rec?.metrics?.off) ? Number(rec.metrics.off.toFixed(1)) : null,

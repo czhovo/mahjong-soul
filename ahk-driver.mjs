@@ -1,10 +1,50 @@
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
+import {existsSync} from 'node:fs';
 import {mkdir, appendFile, readFile, unlink} from 'node:fs/promises';
+import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {actionTimeoutMs} from './ahk-output.mjs';
+import {resolveInputWorkerCommand} from './platform-paths.mjs';
 
-// One resident AHK output worker connected via direct UTF-8 stdin/stdout pipes.
+export function defaultMacBundleLinksVirtualPointer({
+  steamApp = process.env.MAJSOUL_STEAM_APP || join(homedir(), 'Library/Application Support/Steam/steamapps/common/MahjongSoul/Jantama_MahjongSoul.app'),
+  platform = process.platform,
+  runOtool = exe => execFileSync('/usr/bin/otool', ['-L', exe], {encoding: 'utf8', timeout: 2000}),
+} = {}) {
+  if (platform !== 'darwin') return null;
+  const appExe = join(steamApp, 'Contents/MacOS/雀魂麻將');
+  if (!existsSync(appExe)) return null;
+  try {
+    return runOtool(appExe).includes('libtingfeng_vp.dylib');
+  } catch {
+    return null;
+  }
+}
+
+export function classifyWorkerCloseError(code, diagnostics, {checkBundleLinked = defaultMacBundleLinksVirtualPointer} = {}) {
+  const lines = String(diagnostics ?? '').split(/\r?\n/).map(line => line.trim());
+  if (lines.includes('virtual_pointer_failed:different_virtual_pointer_helper_already_loaded')) {
+    return Object.assign(Error('雀魂仍加载着另一目录的后台点击组件。请退出并重新打开雀魂，再启动听风执牌。'), {code: 'INPUT_HELPER_CONFLICT'});
+  }
+  const notLoaded = lines.some(line =>
+    line.includes('helper_not_loaded_restart_game') || line.includes('incompatible_virtual_pointer_helper'),
+  );
+  if (notLoaded) {
+    if (checkBundleLinked?.() === false) {
+      return Object.assign(
+        Error('雀魂应用包未安装后台静默点击组件（可能已被 Steam 更新或校验覆盖）。请退出雀魂并运行 python3 scripts/install-osx-virtual-pointer.py 重装后再试。'),
+        {code: 'INPUT_HELPER_CONFLICT', reason: 'bundle_missing_virtual_pointer_link'},
+      );
+    }
+    return Object.assign(Error('当前运行的雀魂尚未加载后台静默点击组件。请退出并重新打开一次雀魂，再启动听风执牌。'), {code: 'INPUT_HELPER_CONFLICT'});
+  }
+  return Error(`AHK worker exited ${code}: ${diagnostics}`);
+}
+
+// One resident input output worker connected via direct UTF-8 stdin/stdout pipes.
+// - Windows: AutoHotkey v2 + output.ahk (+ virtual-pointer)
+// - macOS: native Swift CGEventPostToPid driver (mac-input-driver)
 // Zero disk-queue polling, zero fs.watch contention, in-memory single-flight
 // serialization, tiered action timeouts, and strict inputNotSent vs unknown
 // outcome separation.
@@ -33,20 +73,18 @@ export class AhkDriver {
     const token = this.options.readyToken ?? randomUUID();
     const readyTimeout = this.options.readyTimeoutMs ?? (virtual ? 15000 : 5000);
     const ready = this.wait(token, readyTimeout);
-    const executable = this.options.executable ?? join(this.root, 'runtime/ahk-v2/AutoHotkey64.exe');
-    const scriptPath = this.options.scriptPath ?? join(this.root, 'output.ahk');
     const targetWindowId = Number.isSafeInteger(this.options.targetWindowId) && this.options.targetWindowId > 0
       ? this.options.targetWindowId
       : null;
-    const args = this.options.args ?? [
-      '/ErrorStdOut',
-      scriptPath,
-      '--worker',
+    const {executable, args} = resolveInputWorkerCommand(this.root, {
+      executable: this.options.executable,
+      scriptPath: this.options.scriptPath,
+      args: this.options.args,
       token,
-      ...(virtual ? ['--virtual-pointer'] : []),
-      ...(targetWindowId ? ['--window', String(targetWindowId)] : []),
-      ...(this.options.extraArgs ?? []),
-    ];
+      virtual,
+      targetWindowId,
+      extraArgs: this.options.extraArgs ?? [],
+    });
     this.child = spawn(executable, args, {windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});
     this.child.stdout.setEncoding('utf8');
     this.child.stderr.setEncoding('utf8');
@@ -58,11 +96,7 @@ export class AhkDriver {
     this.child.stdin.on('error', () => {});
     this.child.on('error', e => this.fail(e));
     this.child.on('close', code => {
-      const conflict = this.diagnostics.split(/\r?\n/).some(line => line.trim() === 'virtual_pointer_failed:different_virtual_pointer_helper_already_loaded');
-      const error = conflict
-        ? Object.assign(Error('雀魂仍加载着另一目录的后台点击组件。请退出并重新打开雀魂，再启动听风执牌。'), {code: 'INPUT_HELPER_CONFLICT'})
-        : Error(`AHK worker exited ${code}: ${this.diagnostics}`);
-      this.fail(error);
+      this.fail(classifyWorkerCloseError(code, this.diagnostics));
     });
     try {
       await ready;
@@ -205,12 +239,17 @@ export class AhkDriver {
         const killTimer = setTimeout(() => {
           try { child.kill(); } catch {}
         }, 250);
+        const hardKillTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, 1200);
         const failTimer = setTimeout(() => {
           clearTimeout(killTimer);
+          clearTimeout(hardKillTimer);
           reject(Error('AHK worker did not exit; queue retained'));
         }, 2000);
         child.once('exit', () => {
           clearTimeout(killTimer);
+          clearTimeout(hardKillTimer);
           clearTimeout(failTimer);
           resolve();
         });

@@ -40,9 +40,9 @@ def retry_faces(entry, native, scale):
         if any(marker_matches_face(t,polygon) for t in entry['tiles']):continue
         points=(np.asarray(polygon)-[1,31])*[sx,sy]+[1,31]
         x,y,w,h=cv2.boundingRect(np.float32(points))
-        px_pad,py_pad=max(1,round(6*sx)),max(1,round(6*sy))
-        x0,y0=max(0,x-px_pad),max(0,y-py_pad)
-        x1,y1=min(native.shape[1],x+w+px_pad),min(native.shape[0],y+h+py_pad)
+        pad_x,pad_y=max(1,round(6*sx)),max(1,round(6*sy))
+        x0,y0=max(0,x-pad_x),max(0,y-pad_y)
+        x1,y1=min(native.shape[1],x+w+pad_x),min(native.shape[0],y+h+pad_y)
         sample=native[y0:y1,x0:x1]
         if not sample.size:continue
         candidates=[]
@@ -99,4 +99,8 @@ def refine_native_regions(coded,native,scale,*,skip_own_melds=False,same_pixels=
         discard_covered_rejections(entry)
         # Slot geometry needs the immutable prefix restored first.
         order_river(entry,position)
-        entry['complete']=not entry.get('prefix_missing') and not entry.get('layout_gap') and not entry.get('rejected') and faces_match_polygons(entry['tiles'],entry.get('face_polygons',[]))
+        if entry.get('phantom_outer_row'):
+            n=entry.get('reused_prefix_count',0) if entry.get('recognition_mode')=='last-row' else 0
+            if any(t.get('row')==entry.get('active_row') for t in entry.get('tiles',[])[n:]):
+                entry['phantom_outer_row']=False
+        entry['complete']=not entry.get('prefix_missing') and not entry.get('layout_gap') and not entry.get('rejected') and not entry.get('phantom_outer_row') and faces_match_polygons(entry['tiles'],entry.get('face_polygons',[]))

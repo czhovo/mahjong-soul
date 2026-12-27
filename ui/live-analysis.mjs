@@ -472,6 +472,9 @@ export function buildRankedCandidates(rankedRaw = [], selectedResponse = '', {
     const deltaFromBest = score != null && topScore != null ? Number((score - topScore).toFixed(1)) : null;
     const winProbability = Number.isFinite(row?.win_probability) ? Number((row.win_probability * 100).toFixed(2)) : null;
     const pRon = Number.isFinite(row?.current_p_ron) ? Number((row.current_p_ron * 100).toFixed(2)) : null;
+    const foldProbability = Number.isFinite(row?.fold_probability) && row.fold_probability >= 0 && row.fold_probability <= 1
+      ? Number((row.fold_probability * 100).toFixed(1))
+      : null;
     const shanten = Number.isInteger(row?.shanten) ? row.shanten : null;
     const firstOpenReasons = Array.isArray(row?.first_open_reasons)
       ? row.first_open_reasons.map(c => ({code: c, label: FIRST_OPEN_REASON_LABELS[c] ?? c}))
@@ -488,6 +491,7 @@ export function buildRankedCandidates(rankedRaw = [], selectedResponse = '', {
       deltaFromBest,
       winProbability,
       pRon,
+      foldProbability,
       shanten,
       firstOpenReasons,
       isSelected,
@@ -889,6 +893,111 @@ export function normalizeLiveWaits(waits) {
   return out;
 }
 
+export function normalizeOpponentBeliefs(telemetry = null, {selfSeat = 0, players = 4} = {}) {
+  const t = telemetry && typeof telemetry === 'object' ? telemetry : {};
+  const rawList = Array.isArray(t.opponent_beliefs) ? t.opponent_beliefs : [];
+  const beliefActive = t?.conditional_draw_exposure?.belief_mode === 1
+    || t?.passive_defense_work?.belief_mode === 1
+    || Array.isArray(t.opponent_beliefs);
+  if (!rawList.length) {
+    return {beliefActive, beliefs: []};
+  }
+  const seatCount = players === 3 ? 3 : 4;
+  const normSelf = Number.isInteger(selfSeat) && selfSeat >= 0 && selfSeat < seatCount ? selfSeat : 0;
+  const relOrder = seatCount === 3 ? ['bottom', 'right', 'left'] : ['bottom', 'right', 'top', 'left'];
+  const posLabels = {bottom: '自家', right: '下家', top: '对家', left: '上家'};
+  const suitLabels = {W: '万子', B: '筒子', T: '条子'};
+
+  const beliefs = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const seat = Number(raw.seat);
+    if (!Number.isInteger(seat) || seat < 0 || seat >= seatCount) continue;
+    const delta = (seat - normSelf + seatCount) % seatCount;
+    if (delta === 0) continue;
+    const position = relOrder[delta] ?? 'right';
+    const posLabel = posLabels[position] ?? '对手';
+
+    const pTenpaiRaw = Number.isFinite(raw.p_tenpai) ? Math.max(0, Math.min(1, raw.p_tenpai)) : 0;
+    const pRoncapRaw = Number.isFinite(raw.p_roncap) ? Math.max(0, Math.min(1, raw.p_roncap)) : 0;
+    const pFoldRaw = Number.isFinite(raw.p_fold) ? Math.max(0, Math.min(1, raw.p_fold)) : 0;
+    const riichi = Boolean(raw.riichi);
+    const meanRonValue = Number.isFinite(raw.mean_ron_value) && raw.mean_ron_value > 0
+      ? Math.round(raw.mean_ron_value)
+      : null;
+
+    let statusLabel = '正常推进';
+    let statusTone = 'neutral';
+    if (riichi) {
+      statusLabel = '立直中';
+      statusTone = 'danger';
+    } else if (pTenpaiRaw >= 0.40) {
+      statusLabel = '高听牌威胁';
+      statusTone = 'danger';
+    } else if (pFoldRaw >= 0.35) {
+      statusLabel = '弃和中';
+      statusTone = 'safe';
+    } else if (pTenpaiRaw >= 0.15) {
+      statusLabel = '疑似听牌';
+      statusTone = 'caution';
+    }
+
+    const tendencies = [];
+    const flushProbRaw = Number.isFinite(raw.flush_prob) ? raw.flush_prob : 0;
+    if (flushProbRaw >= 0.30 && suitLabels[raw.flush_suit]) {
+      const pct = Math.round(flushProbRaw * 100);
+      tendencies.push({kind: 'flush', suit: raw.flush_suit, label: `${suitLabels[raw.flush_suit]}染手 ${pct}%`, pct});
+    }
+    const toitoiRaw = Number.isFinite(raw.toitoi_signal) ? raw.toitoi_signal : 0;
+    if (toitoiRaw >= 0.35) {
+      tendencies.push({kind: 'toitoi', label: '对对倾向', pct: Math.round(toitoiRaw * 100)});
+    }
+    const tanyaoRaw = Number.isFinite(raw.tanyao_signal) ? raw.tanyao_signal : 0;
+    if (tanyaoRaw >= 0.45) {
+      tendencies.push({kind: 'tanyao', label: '断幺倾向', pct: Math.round(tanyaoRaw * 100)});
+    }
+
+    const topWaits = (Array.isArray(raw.top_waits) ? raw.top_waits : [])
+      .filter(w => w && TILE_CODE_RE.test(String(w.tile ?? '')))
+      .slice(0, 5)
+      .map(w => ({
+        tile: String(w.tile),
+        label: tileCodeToCn(w.tile),
+        prob: Number.isFinite(w.prob) ? Number((w.prob * 100).toFixed(1)) : 0,
+        value: Number.isFinite(w.value) && w.value > 0 ? Math.round(w.value) : null,
+      }));
+
+    const topPairs = (Array.isArray(raw.top_pairs) ? raw.top_pairs : [])
+      .filter(p => p && TILE_CODE_RE.test(String(p.tile ?? '')))
+      .slice(0, 4)
+      .map(p => ({
+        tile: String(p.tile),
+        label: tileCodeToCn(p.tile),
+        prob: Number.isFinite(p.prob) ? Number((p.prob * 100).toFixed(1)) : 0,
+      }));
+
+    beliefs.push({
+      seat,
+      windLabel: WIND_NAMES[seat] ?? `${seat}`,
+      position,
+      posLabel,
+      riichi,
+      pTenpai: Number((pTenpaiRaw * 100).toFixed(1)),
+      pRoncap: Number((pRoncapRaw * 100).toFixed(1)),
+      pFold: Number((pFoldRaw * 100).toFixed(1)),
+      meanRonValue,
+      statusLabel,
+      statusTone,
+      tendencies,
+      topWaits,
+      topPairs,
+    });
+  }
+
+  beliefs.sort((a, b) => relOrder.indexOf(a.position) - relOrder.indexOf(b.position));
+  return {beliefActive, beliefs};
+}
+
 export function buildLiveThoughtPayload({
   decision,
   frame = null,
@@ -927,9 +1036,25 @@ export function buildLiveThoughtPayload({
   const opponentRiichiCount = (table?.seats ?? []).filter(s => !s.isSelf && s.riichi).length;
 
   const rankedRaw = Array.isArray(output?.decision_options?.ranked) ? output.decision_options.ranked : [];
+  const normSelectedResp = response;
+  const rawSelectedRow = rankedRaw.find(r => {
+    const rr = String(r?.response ?? '').trim();
+    return normSelectedResp && rr && (rr === normSelectedResp || rr.startsWith(`${normSelectedResp} `));
+  }) || rankedRaw[0] || null;
+  const rawFold = Number.isFinite(metrics.foldProbability)
+    ? metrics.foldProbability
+    : (Number.isFinite(telemetry.selected_fold_probability)
+      ? telemetry.selected_fold_probability
+      : (Number.isFinite(rawSelectedRow?.fold_probability) ? rawSelectedRow.fold_probability : null));
+  const foldProbability = rawFold !== null && rawFold >= 0 && rawFold <= 1
+    ? Number((rawFold * 100).toFixed(1))
+    : null;
+  const effectivePolicy = metrics.policy
+    ?? (foldProbability !== null && foldProbability > 50 ? 'defense' : null);
+
   const ranked = buildRankedCandidates(rankedRaw, response, {
     isClosed,
-    policy: metrics.policy ?? null,
+    policy: effectivePolicy,
     opponentRiichi: opponentRiichiCount > 0,
   }).map(r => {
     const uke = insights?.candidateUke && Number.isInteger(insights.candidateUke[r.response])
@@ -981,7 +1106,7 @@ export function buildLiveThoughtPayload({
   });
 
   const routes = buildRouteComparison(ranked, {
-    policy: metrics.policy ?? null,
+    policy: effectivePolicy,
     selectedResponse: response,
     yakumanNames,
     isClosed,
@@ -1026,6 +1151,9 @@ export function buildLiveThoughtPayload({
   const pRon = Number.isFinite(metrics.pRon)
     ? Number((metrics.pRon * 100).toFixed(2))
     : (selectedCand?.pRon ?? null);
+  const finalFoldProbability = foldProbability ?? selectedCand?.foldProbability ?? null;
+  const finalEffectivePolicy = effectivePolicy
+    ?? (finalFoldProbability !== null && finalFoldProbability > 50 ? 'defense' : null);
 
   const drawnTile = typeof lastReq?.state === 'string' && lastReq.state.startsWith('2 ')
     ? lastReq.state.trim().split(/\s+/)[1] ?? null
@@ -1040,13 +1168,18 @@ export function buildLiveThoughtPayload({
     thinking: false,
     selectedResponse: response,
     ranked,
-    policy: metrics.policy ?? null,
+    policy: finalEffectivePolicy,
     firstOpenReasons,
     yakumanNames,
     shanten: handProfile.shanten,
     isClosed,
     opponentRiichiCount,
     actionOffers,
+  });
+
+  const {beliefActive, beliefs: opponentBeliefs} = normalizeOpponentBeliefs(telemetry, {
+    selfSeat: table?.selfSeat ?? 0,
+    players,
   });
 
   return {
@@ -1061,13 +1194,16 @@ export function buildLiveThoughtPayload({
     offDelta: normOffDelta,
     pWin,
     pRon,
+    foldProbability: finalFoldProbability,
     turnWinProb,
     topGap,
-    policy: metrics.policy ?? null,
+    policy: finalEffectivePolicy,
     basis: metrics.basis ?? '未听流局基准评分',
     shanten: handProfile.shanten,
     firstOpenReasons,
     yakumanNames,
+    beliefActive,
+    opponentBeliefs,
     expectedLoss: Number.isFinite(telemetry.selected_current_expected_loss)
       ? Math.round(telemetry.selected_current_expected_loss)
       : null,

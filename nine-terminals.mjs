@@ -2,6 +2,7 @@ import {GAME} from './game-rules.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {hasTsumoHand} from './tsumo-guard.mjs';
 import {hasSpareNorth} from './auto-kita-effect.mjs';
+import {isManualNorthOnly,disableAutoNorthIfNeeded} from './auto-kita.mjs';
 
 // null means recognition is incomplete; false means the first turn has passed.
 export function nineTerminalsOpening(frame){
@@ -45,29 +46,36 @@ export function nineTerminalsChoice(frame){
 
 // Consume this client-only prompt before any opening/recovery or bot request.
 // Each retry uses a fresh frame proving that the same button is still present.
-export async function resolveNineTerminals(frame,{inspect,adapter,signal,report=()=>{},record=async()=>{},now=()=>performance.now(),wait=()=>delay(100,undefined,{signal})}){
+export async function resolveNineTerminals(frame,{inspect,adapter,signal,riichi=false,report=()=>{},record=async()=>{},now=()=>performance.now(),wait=()=>delay(100,undefined,{signal})}){
  let lastSent=-Infinity,lastNotice=null;
- while(frame.controls?.KYUSHU||(adapter.kokushiRoute?.active&&frame.controls?.KITA&&!hasSpareNorth(frame))){
+ if(isManualNorthOnly(adapter,{riichi})&&!frame.controls?.KYUSHU){
+  if(await disableAutoNorthIfNeeded(frame,adapter,{riichi})){
+   await wait();
+   frame=await inspect();
+  }
+  return frame;
+ }
+ while(frame.controls?.KYUSHU){
   if(signal?.aborted)throw Object.assign(Error('Nine terminals handling stopped'),{name:'AbortError'});
   // Leave wins to the existing HU/auto-win path; never wait here or press PASS.
   const locked=adapter.kokushiRoute?.active===true;
   if(winPriority(frame)||(!locked&&nineTerminalsOpening(frame)===false))return frame;
-  if(locked&&await adapter.kokushiRoute.disableAutoNorth(frame,adapter)){
+  if(isManualNorthOnly(adapter,{riichi})&&await disableAutoNorthIfNeeded(frame,adapter,{riichi})){
    await wait();
    frame=await inspect();
    continue;
   }
-  if(Object.keys(frame.controls).some(k=>!['KYUSHU','PASS',...(locked&&!hasSpareNorth(frame)?['KITA']:[])].includes(k))){
+  if(Object.keys(frame.controls).some(k=>!['KYUSHU','PASS'].includes(k))){
    const controls={...frame.controls};delete controls.KYUSHU;
    // Keep the observation bound to adapter.latest and its original targets.
    frame.controls=controls;return frame;
   }
-  const choice=nineTerminalsChoice(frame)??(locked&&frame.hand?.complete&&!frame.hand.rejected?.length&&frame.controls.PASS?{action:'PASS',center:frame.controls.PASS.center}:null);
+  const choice=nineTerminalsChoice(frame);
   if(choice&&now()-lastSent>=1200){
    try{
     await adapter.sendClick(frame,choice.center);
     lastSent=now();
-    const message=choice.count?`九种九牌：${choice.count}种幺九牌，继续打牌`:'国士无双路线，跳过拔北';
+    const message=`九种九牌：${choice.count}种幺九牌，继续打牌`;
     if(lastNotice!==message){report(message);lastNotice=message;}
     await record({kind:'nine_terminals_input',frame:frame.id,count:choice.count,action:choice.action});
    }catch(error){

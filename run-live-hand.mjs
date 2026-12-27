@@ -5,6 +5,9 @@ import {saveStatus,flushEvidence,appendEvidence} from './background-evidence.mjs
 import {resolveNineTerminals} from './nine-terminals.mjs';
 import {KokushiRoute} from './kokushi-route.mjs';
 import {automaticNorthDraw,isDamaTenpaiNorthDraw} from './auto-kita-effect.mjs';
+import {isManualNorthOnly,disableAutoNorthIfNeeded,resetOpponentKokushiThreat} from './auto-kita.mjs';
+import {isDefenseRoute} from './decision-metrics.mjs';
+import {declaredSeats} from './confirmed-riichi.mjs';
 import {visibleActions} from './visible-actions.mjs';
 import {decisionPolicy} from './action-policy.mjs';
 import {OpeningScoreRetry} from './opening-score-retry.mjs';
@@ -20,7 +23,7 @@ import {PersistentEnginePool} from './engine-exchange.mjs';
 import {LiveCycle} from './live-cycle.mjs';
 import {verifyDiscard} from './discard-verification.mjs';
 import {roundIdentity,AbnormalBoundaryTracker} from './round-boundary.mjs';
-import {nextOpening,estimatedNextOpening} from './next-opening.mjs';
+import {nextOpening,estimatedNextOpening,isAbortiveDrawTransition} from './next-opening.mjs';
 import {checkpointReplacer} from './checkpoint-json.mjs';
 import {cleanupRuntime} from './runtime-cleanup.mjs';
 import {acquireProcessLock} from './process-lock.mjs';
@@ -33,7 +36,7 @@ import {snapshotRecovery} from './snapshot-recovery.mjs';
 import {acquireStart} from './acquire-start.mjs';
 import {holdDecisionFocus} from './decision-focus.mjs';
 import {SearchBudget} from './search-budget.mjs';
-import {WindowsNotifier,formatRoundLabel,parseWinScreenshotInfo,mergeOwnWinInfo,extractMatchResultInfo} from './windows-notify.mjs';
+import {WindowsNotifier,formatRoundLabel,parseWinScreenshotInfo,mergeOwnWinInfo,extractMatchResultInfo,classifyHandOutcome} from './windows-notify.mjs';
 
 const ROOT=dirname(fileURLToPath(import.meta.url));
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -110,7 +113,7 @@ export async function runLiveHand(config){
   await decisionFocus.ready;
  }
  const settlements=continuing?.settlements??new SettlementCollector();
- let handWinInfo=null,lastObservedRemaining=null,emittedOwnWinKey=null;
+ let handWinInfo=null,otherWinType=null,lastObservedRemaining=null,emittedOwnWinKey=null;
  const emitOwnWinOnce=(winInfo,extra={})=>{
   if(process.env.MAJSOUL_UI_TELEMETRY!=='1'||!winInfo)return;
   const key=JSON.stringify([winInfo.han??null,winInfo.fu??null,winInfo.yaku??[],extra.delta??null,extra.roundLabel??null]);
@@ -146,6 +149,8 @@ export async function runLiveHand(config){
   if(page?.kind==='own-win-settlement'){
    handWinInfo=mergeOwnWinInfo(handWinInfo,page);
    emitOwnWinOnce(handWinInfo);
+  }else if(page?.kind==='other-win-settlement'&&(page.winType==='ron'||page.winType==='tsumo')){
+   otherWinType=page.winType;
   }
   if(typeof page?.screenshot==='string'){
    const winParsed=parseWinScreenshotInfo(page.screenshot);
@@ -171,9 +176,10 @@ export async function runLiveHand(config){
   adapter=config.runtime?.adapter??new ClientAdapter({get_window_state:()=>capture.capture()},config.window);await adapter.ready;
   adapter.bindAbortSignal?.(config.signal);
   if(continuing)reconnectAdapter(continuing.pump.adapter,adapter);
-  adapter.naku=config.naku===true;
+  adapter.naku=config.naku!==false;
   adapter.kokushiRoute=kokushiRoute;
   adapter.onModalStatus=message=>terminal.line(message);
+  adapter.onRoomModeChanged=rm=>terminal.line(`已从左上角房间名识别局制：${rm.label}（自动切换为${rm.scheduled_winds===2?'半庄战':'东风战'}）`,false,'opening');
   adapter.onAccountChanged=(name,info)=>{
    terminal.setAccount(name);
    notifier.setAccount?.(name);
@@ -188,6 +194,11 @@ export async function runLiveHand(config){
   }
   adapter.onRecognitionStatus=message=>terminal.line(message,false,'recovery');
   adapter.onCallWaitDetected=event=>terminal.callWaitConfirmed(event);
+  adapter.onCallWaitFastPass=record=>{
+   if(record?.triggered===true){
+    appendEvidence(join(directory,'events.jsonl'),JSON.stringify({at:new Date().toISOString(),kind:'call_wait_fast_pass',...record})+'\n');
+   }
+  };
   adapter.onSavedScreenshot=message=>{
    const winParsed=parseWinScreenshotInfo(message);
    if(winParsed)handWinInfo=mergeOwnWinInfo(handWinInfo,winParsed);
@@ -205,13 +216,15 @@ export async function runLiveHand(config){
    const inspectButtons=async()=>{
     const frame=await inspect(...args);
     kokushiRoute.observe(frame,session);
-    if(!kokushiRoute.active&&automaticNorthDraw(frame,adapter.autoKitaOutput))terminal.buttonNotice=null;
+    const selfRiichi=!!(session&&declaredSeats(session.requests).has(session.seat));
+    if(!isManualNorthOnly(adapter,{riichi:selfRiichi})&&automaticNorthDraw(frame,adapter.autoKitaOutput,undefined,{riichi:selfRiichi}))terminal.buttonNotice=null;
     else terminal.observeButtons(frame);
     if(!terminal.buttonNotice&&decisionFocus)await releaseDecisionFocus();
     return frame;
    };
    let frame=await inspectButtons();
-   frame=await resolveNineTerminals(frame,{inspect:inspectButtons,adapter,signal:config.signal,
+   const selfRiichiInspect=!!(session&&declaredSeats(session.requests).has(session.seat));
+   frame=await resolveNineTerminals(frame,{inspect:inspectButtons,adapter,signal:config.signal,riichi:selfRiichiInspect,
     report:message=>{terminal.printButtonNotice(true);terminal.line(message);},
     record:event=>appendEvidence(join(directory,'events.jsonl'),JSON.stringify({at:new Date().toISOString(),...event})+'\n','utf8')});
    const corrected=scoreRetry.observe(frame,session?.context??config.context,session?.requests??[]);
@@ -232,12 +245,13 @@ export async function runLiveHand(config){
    // Stable settlement overlay is the result, without a central-score veto.
    const finalScores=settlements.candidate,ctx=session?.context??config.context;
    if(finalScores&&ctx?.scores){
-    const roundKey=JSON.stringify([config.seats,ctx.hand_index,ctx.honba]);
+    const roundKey=JSON.stringify([config.wind??0,config.seats,ctx.hand_index,ctx.honba]);
     terminal.settlement(finalScores,ctx,roundKey);
     const selfSeat=finalScores.seats?.self;
+    const selfRiichi=Number.isInteger(selfSeat)&&declaredSeats(session?.requests).has(selfSeat);
     const selfDelta=Number.isInteger(selfSeat)&&Number.isInteger(finalScores.scores?.[selfSeat])&&Number.isInteger(ctx.scores?.[selfSeat])
      ?finalScores.scores[selfSeat]-ctx.scores[selfSeat]:null;
-    if(handWinInfo||(selfDelta!==null&&selfDelta>=1000&&!finalScores.exhaustive)){
+    if(handWinInfo||classifyHandOutcome({result:finalScores,context:ctx,ownWin:handWinInfo,otherWinType,selfRiichi})==='own_win'){
      emitOwnWinOnce(handWinInfo??{label:'和了',yaku:[]},{delta:selfDelta,roundLabel:formatRoundLabel(ctx,config.wind??0)});
     }
     notifier.notifyHandEnded({
@@ -246,6 +260,8 @@ export async function runLiveHand(config){
      result:finalScores,
      context:ctx,
      ownWin:handWinInfo,
+     otherWinType,
+     selfRiichi,
      remaining:lastObservedRemaining,
      frame,
     });
@@ -286,6 +302,11 @@ export async function runLiveHand(config){
   while(true){
   session=continuing?.session??new TingfengSession(config.executable,join(directory,handsCompleted?`session-${handsCompleted+1}`:'session'),{enginePool:sharedEnginePool});
   session.kokushiRoute=kokushiRoute;
+  if(GAME.sanma&&!continuing){resetOpponentKokushiThreat(adapter);session.opponentKokushiThreat=false;session.defenseManualNorth=false;}
+  else if(GAME.sanma){
+   if(adapter.opponentKokushiThreat===true)session.opponentKokushiThreat=true;
+   if(adapter.defenseManualNorth===true)session.defenseManualNorth=true;
+  }
   session.verifiedBudgetEngine=status.engine;
   session.searchBudget=adapter.searchBudget;
   if(!continuing)scoreRetry.begin(config.context);
@@ -293,7 +314,8 @@ export async function runLiveHand(config){
   session.decide=async (...args)=>{
    const draw=args[0]?.state?.match(/^2 (\S+)$/)?.[1];
    if(draw)kokushiRoute.checkThirdDraw(session.discardObservation,session.requests,session.seat,args[1]);
-   if(draw&&!kokushiRoute.active&&automaticNorthDraw(session.discardObservation,adapter.autoKitaOutput,draw))
+   const selfRiichi=declaredSeats(session.requests??[]).has(session.seat);
+   if(draw&&!isManualNorthOnly(adapter,{riichi:selfRiichi})&&automaticNorthDraw(session.discardObservation,adapter.autoKitaOutput,draw,{riichi:selfRiichi}))
     throw Object.assign(Error('等待自动拔北后的补摸'),{code:'AUTO_KITA_PENDING'});
    const decisionFrame=structuredClone(terminal.scoreFrame);
    if(args[0]?.state?.startsWith('2 '))terminal.publicEvent(args[0]);
@@ -340,6 +362,23 @@ export async function runLiveHand(config){
    }catch(error){await releaseDecisionFocus();throw error;}
    finally{scoreRetry.decisionFinished();}
    if(!args[2]?.reuseObserved&&args[0]?.state?.startsWith('3 '))terminal.ledgerEvents([args[0]],decision.input.requests.length-1);
+   if(GAME.sanma){
+    const selfRiichiAfter=selfRiichi||decision.output?.response?.startsWith('LIZHI ');
+    if(decision?.insights?.opponentKokushi?.threat===true){
+     const firstDetected=adapter.opponentKokushiThreat!==true;
+     adapter.opponentKokushiThreat=true;
+     session.opponentKokushiThreat=true;
+     if(!selfRiichiAfter)delete adapter.autoKitaOutput;
+     if(firstDetected&&!selfRiichiAfter)terminal.line('检测到对手疑似国士无双，已关闭自动拔北');
+     if(!selfRiichiAfter)await disableAutoNorthIfNeeded(adapter.latest??terminal.scoreFrame,adapter,{riichi:false});
+    }
+    if(!selfRiichiAfter&&isDefenseRoute(decision.metrics,decision.telemetry)){
+     adapter.defenseManualNorth=true;
+     session.defenseManualNorth=true;
+     delete adapter.autoKitaOutput;
+     await disableAutoNorthIfNeeded(adapter.latest??terminal.scoreFrame,adapter,{riichi:false});
+    }
+   }
    terminal.decision(decision,waitHistory(session),args[0],decisionFrame);
    return decision;
   };
@@ -353,12 +392,14 @@ export async function runLiveHand(config){
    terminal.line('采集已重新接入，沿用本局事件记录');continuing=null;
   }else if(config.openingFrame){
    before=config.openingFrame;
+   adapter.kitaEvidence?.observe(before);
    kokushiRoute.observe(before);
    adapter.searchBudget.beginHand(roundIdentity(before),isOwnDecisionFrame(before)?before.time_reserve:null);
    for(const message of adapter.searchBudget.drain())terminal.budgetNotice(message);
    terminal.startRound(before);
    if(config.snapshot){session.context=config.context;session.restoreSnapshot(config.snapshot);}
    else session.begin({seat:config.seats.self,round:config.wind,hand:config.hand,indicator:config.indicator,context:config.context});
+   session.discardObservation=before;
    pump=new LiveCycle(adapter,session,{before,decision:null,evidence:join(directory,'events.jsonl'),boundaryOptions:config.boundaryOptions});
    if(config.snapshot){
     terminal.takeover(before,session.context,config.snapshot.event);
@@ -387,6 +428,7 @@ export async function runLiveHand(config){
    session.observe({state:`3 ${seat} PLAY ${config.rivers[p][0]}`,validact:null});
    }
    before=await adapter.inspect({meld_count:0,phase:'auto'});validateOpening(config,before);
+   session.discardObservation=before;
    adapter.searchBudget.beginHand(roundIdentity(before),isOwnDecisionFrame(before)?before.time_reserve:null);
    for(const message of adapter.searchBudget.drain())terminal.budgetNotice(message);
    terminal.startRound(before);terminal.baseline(before,config.hand,session.context);showOpeningRiver(before);
@@ -399,7 +441,7 @@ export async function runLiveHand(config){
    if(damaOpeningNorth){
     pump=new LiveCycle(adapter,session,{decision:null,before,evidence:join(directory,'events.jsonl'),boundaryOptions:config.boundaryOptions});
     pump.publicFrame=before;pump.snapshotEvent=draw;
-   }else if(!kokushiRoute.active&&automaticNorthDraw(before,adapter.autoKitaOutput)){
+   }else if(!isManualNorthOnly(adapter)&&automaticNorthDraw(before,adapter.autoKitaOutput,config.draw,{riichi:false})){
     pump=new LiveCycle(adapter,session,{decision:null,before,evidence:join(directory,'events.jsonl'),boundaryOptions:config.boundaryOptions});
     pump.publicFrame=before;pump.snapshotEvent=draw;pump.waitForAutomaticNorth(before,[draw]);
    }else if(kokushiRoute.active||hasSpecialOpening||before.controls?.KYUSHU){
@@ -447,7 +489,7 @@ export async function runLiveHand(config){
   }
   if(result.status==='round_boundary'&&result.abnormal&&!result.sameRoundReset){
    const ctx=session?.context??config.context;
-   const roundKey=JSON.stringify([config.seats,ctx?.hand_index,ctx?.honba]);
+   const roundKey=JSON.stringify([config.wind??0,config.seats,ctx?.hand_index,ctx?.honba]);
    notifier.notifyHandEnded({
     roundKey,
     roundLabel:formatRoundLabel(ctx,config.wind??0),
@@ -463,7 +505,7 @@ export async function runLiveHand(config){
    await sharedEnginePool.resetSession({reason:result.status});
    if(result.sameRoundReset){
     const ctx=session?.context??config.context;
-    const roundKey=JSON.stringify([config.seats,ctx?.hand_index,ctx?.honba]);
+    const roundKey=JSON.stringify([config.wind??0,config.seats,ctx?.hand_index,ctx?.honba]);
     notifier.notifyHandEnded({
      roundKey,
      roundLabel:formatRoundLabel(ctx,config.wind??0),
@@ -481,11 +523,14 @@ export async function runLiveHand(config){
    const nextDeadline=Math.min(runEnd,performance.now()+30000);
    let tableReadAttempts=0,tableReadDone=false,tableProof=null;
    const allowSameRound=result.sameRoundReset===true;
+   let abortiveDrawDetected=allowSameRound;
    const transitionTracker=new AbnormalBoundaryTracker(config.boundaryOptions);
    transitionTracker.markSettlement();
    const settledScores=()=>settlements.candidate??(result.proof?.source==='visible-settlement-candidate'||result.proof?.verified?result.proof:null);
    const openingWaitReasons=new Map();
-   const scoreWaitUntil=performance.now()+1500;
+   // Abortive draws / same-round restarts have no settlement screen in Mahjong Soul,
+   // so read center table scores immediately without waiting 1500ms for a non-existent overlay.
+   const scoreWaitUntil=allowSameRound?performance.now():performance.now()+1500;
    while(performance.now()<nextDeadline&&!config.signal?.aborted){
     let next=await adapter.inspect({meld_count:0,phase:'auto',observeSettlement:true,auto_meld_count:true});
     if(next.settlement?.complete||next.result_page?.kind==='own-win-settlement')transitionTracker.markSettlement();
@@ -497,9 +542,19 @@ export async function runLiveHand(config){
       next=await adapter.inspect({meld_count:0,phase:'auto',observeSettlement:true,auto_meld_count:true,readTableScores:true});
       if(next.table_scores?.complete){
        tableReadDone=true;
+       abortiveDrawDetected=isAbortiveDrawTransition({
+        sameRoundReset:allowSameRound,
+        previous:config,
+        nextIdentity:identity,
+        lastObservedRemaining,
+        tableScores:next.table_scores,
+        nextSticks:next.round?.counters?.riichi_sticks,
+       });
        const labels={self:'自己',right:'下家',opposite:'对家',left:'上家'};
-       terminal.line('结算漏读，牌桌中央点数：'+GAME.positions.map(p=>`${labels[p]} ${next.table_scores?.scores?.[p]?.value??'未读出'}`).join(' / '));
+       const scorePrefix=abortiveDrawDetected?'途中流局/同局重开，牌桌中央点数：':'结算漏读，牌桌中央点数：';
+       terminal.line(scorePrefix+GAME.positions.map(p=>`${labels[p]} ${next.table_scores?.scores?.[p]?.value??'未读出'}`).join(' / '));
        tableProof=tableScoreSettlement(config,{frame:next,firstId:next.id},next,{allowSameRound});
+       if(abortiveDrawDetected)tableProof={...tableProof,abortiveDraw:true};
       }
      }catch(error){tableReadDone=true;terminal.line(`中央点数补读未能采用：${error.message}`);}
     }
@@ -526,7 +581,9 @@ export async function runLiveHand(config){
      }
      opening=nextOpening(config,proof,next,{allowSnapshot:true,allowSameRound});
      const settleCtx=session.context??config.context;
-     const settleKey=JSON.stringify([config.seats,config.context.hand_index,config.context.honba]);
+     const settleKey=JSON.stringify([config.wind??0,config.seats,config.context.hand_index,config.context.honba]);
+     const settleSelfSeat=proof?.seats?.self??config.seats?.self;
+     const settleSelfRiichi=Number.isInteger(settleSelfSeat)&&declaredSeats(session?.requests).has(settleSelfSeat);
      terminal.settlement(proof,settleCtx,settleKey);
      notifier.notifyHandEnded({
       roundKey:settleKey,
@@ -534,23 +591,33 @@ export async function runLiveHand(config){
       result:proof,
       context:settleCtx,
       ownWin:handWinInfo,
+      otherWinType,
+      selfRiichi:settleSelfRiichi,
       remaining:lastObservedRemaining,
-      sameRoundReset:allowSameRound,
+      sameRoundReset:allowSameRound||abortiveDrawDetected,
       frame:next,
      });
      await save({verifiedSettlement:proof});break;
     }catch(openingError){
      try{
       if(settledScores()||tableProof)throw openingError;
-      opening=estimatedNextOpening({...config,context:session.context??config.context},next,{allowSameRound});
-      terminal.line('结算点数漏读：暂用估计点数继续下一局，等待后续结算校正');
+      const isAbortiveFallback=abortiveDrawDetected||isAbortiveDrawTransition({
+       sameRoundReset:allowSameRound,
+       previous:config,
+       nextIdentity:identity,
+       lastObservedRemaining,
+      });
+      opening=estimatedNextOpening({...config,context:session.context??config.context},next,{allowSameRound,abortiveDraw:isAbortiveFallback});
+      terminal.line(isAbortiveFallback
+       ?'途中流局/同局重开：暂用沿用点数继续下一局，等待牌桌中央点数校正'
+       :'结算点数漏读：暂用估计点数继续下一局，等待后续结算校正');
       const fallbackCtx=session.context??config.context;
       notifier.notifyHandEnded({
-       roundKey:JSON.stringify([config.seats,config.context.hand_index,config.context.honba]),
+       roundKey:JSON.stringify([config.wind??0,config.seats,config.context.hand_index,config.context.honba]),
        roundLabel:formatRoundLabel(fallbackCtx,config.wind??0),
        ownWin:handWinInfo,
-       sameRoundReset:allowSameRound,
-       summary:'结算点数漏读，已进入下一局',
+       sameRoundReset:allowSameRound||isAbortiveFallback,
+       summary:isAbortiveFallback?'途中流局/同局重开，已进入下一局':'结算点数漏读，已进入下一局',
        frame:next,
       });
       await save({estimatedSettlement:opening.context});break;
@@ -581,7 +648,7 @@ export async function runLiveHand(config){
     await writeFile(join(directory,`opening-${handsCompleted+1}.json`),JSON.stringify(opening,null,2),'utf8');
     config={...config,...opening};delete config.resume;
     settlements.reset();
-    handWinInfo=null;lastObservedRemaining=null;
+    handWinInfo=null;otherWinType=null;lastObservedRemaining=null;
     adapter.points=null;adapter.initializePoints(opening.context.scores,opening.context.riichi_sticks,opening.seats);
     adapter.call=null;adapter.publicFrameId=null;
     await save({status:'running',automaticOpening:opening.context.source,pending:null});

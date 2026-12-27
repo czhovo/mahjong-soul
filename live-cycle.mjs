@@ -2,10 +2,11 @@ import {discardWaits} from './terminal-log.mjs';
 import {waitHistory} from './wait-details.mjs';
 import {GAME,remainingHands} from './game-rules.mjs';
 import {AutoWin} from './auto-win.mjs';
-import {AutoKita} from './auto-kita.mjs';
+import {AutoKita,noteManualKitaClick,isManualNorthOnly,disableAutoNorthIfNeeded,resetOpponentKokushiThreat} from './auto-kita.mjs';
+import {isDefenseRoute} from './decision-metrics.mjs';
 import {AutoWinGuard} from './auto-win-guard.mjs';
 import {confirmedNorthStock} from './kita-evidence.mjs';
-import {automaticNorthDraw,sameKitaOffer} from './auto-kita-effect.mjs';
+import {automaticNorthDraw,hasOtherKitaBlockingAction,sameKitaOffer,spareNorthPauseKey} from './auto-kita-effect.mjs';
 import {declaredSeats,riichiEvents} from './confirmed-riichi.mjs';
 import {appendEvidence} from './background-evidence.mjs';
 import {currentDecision,newDiscardEvidence,ReactionObservationCache,promptDiscard,matchesCallButtons,missingExpectedCallButtons,hasReactionActionButton,isStaleCommittedDiscard} from './current-decision.mjs';
@@ -32,7 +33,7 @@ import {repairAnchorEvidence,completeDecodedRivers} from './anchor-evidence.mjs'
 import {chainedCallSpan} from './chained-call-span.mjs';
 import {verifyKongDraw} from './kong-transition.mjs';
 import {sameReactionWindow,classifyPassWindow} from './reaction-window.mjs';
-import {changedRound,roundIdentity,conflictingRound,AbnormalBoundaryTracker} from './round-boundary.mjs';
+import {changedRound,roundIdentity,conflictingRound,AbnormalBoundaryTracker,preserveSaneRemaining} from './round-boundary.mjs';
 import {SettlementCollector} from './passive-settlement.mjs';
 import {openingPrefix} from './opening-prefix.mjs';
 import {unchangedDiscard} from './unchanged-discard.mjs';
@@ -87,7 +88,7 @@ export class LiveCycle {
   constructor(adapter,session,{decision,before,evidence,boundaryOptions,minDecisionMs,unconfirmedPromptPassMs,blockedFallbackMs}){
     if(session.pending)throw Error('Start from a confirmed own discard');
     delete adapter.autoWinOutput;
-    if(GAME.sanma)delete adapter.autoKitaOutput; // a new hand; a reconnect retains the existing pump
+    if(GAME.sanma){delete adapter.autoKitaOutput;resetOpponentKokushiThreat(adapter);} // a new hand; a reconnect retains the existing pump
     this.adapter=adapter;this.session=session;this.anchor={decision,before};
     this.consumed=[];this.evidence=evidence;this.actions=0;
     this.minDecisionMs=Number.isFinite(minDecisionMs)?Math.max(0,minDecisionMs):(adapter?.captureSource?1000:0);
@@ -169,7 +170,23 @@ export class LiveCycle {
   acceptAutomaticReplacement(frame,proof){
     const nextTile=proof.request.state.split(' ')[1];
     const wasDamaNorth=this.automaticNorth?.damaNorth===true;
-    if(!wasDamaNorth&&automaticNorthDraw(frame,this.adapter.autoKitaOutput,nextTile))return false;
+    const selfRiichi=this.riichiPassive===true||declaredSeats(this.session.requests).has(this.session.seat);
+    if(!wasDamaNorth&&automaticNorthDraw(frame,this.adapter.autoKitaOutput,nextTile,{riichi:selfRiichi})){
+      if(nextTile!=='Z4'&&frame.auto_kita?.verified&&frame.auto_kita.enabled){
+        const pauseKey=spareNorthPauseKey(frame);
+        if(this.automaticNorth.spareNorthPauseKey!==pauseKey){
+          this.automaticNorth.spareNorthPauseKey=pauseKey;
+          this.automaticNorth.spareNorthPauseSince=performance.now();
+        }
+        if(performance.now()-this.automaticNorth.spareNorthPauseSince>=1000){
+          (this.adapter.autoKitaOutput??={}).pausedKey=pauseKey;
+        }else return false;
+      }else{
+        delete this.automaticNorth.spareNorthPauseKey;
+        delete this.automaticNorth.spareNorthPauseSince;
+        return false;
+      }
+    }
     const requests=[...this.automaticNorth.prefix,{state:`3 ${this.session.seat} KITA Z4`,validact:null},...(proof.extra??[])];
     this.session.observeVerified({verified:true,requests},frame.hand.tiles.slice(0,-1).map(t=>t.tile));
     this.adapter.kitaEvidence?.observe(frame);
@@ -232,7 +249,10 @@ export class LiveCycle {
     if(this.missedScreenshotSavedKeys.has(key))return null;
     this.missedScreenshotEpisodeTags.add(tag);
     this.missedScreenshotSavedKeys.add(key);
-    const targetFrame=this.rawFrame?.id===frame.id?this.rawFrame:frame;
+    const latestFrame=this.adapter?.latest;
+    const targetFrame=this.rawFrame?.id===frame.id
+      ?this.rawFrame
+      :((!frame.imagePath&&!frame.state?.captureEvidence?.frameMemory&&(latestFrame?.state?.captureEvidence?.frameMemory||latestFrame?.imagePath))?latestFrame:frame);
     const task=Promise.resolve().then(async()=>{
       try{
         const saved=await this.adapter.saveMissedRecognitionScreenshot(targetFrame,{tag,reason});
@@ -337,30 +357,62 @@ export class LiveCycle {
       const waitedMs=now-this.blockedFallbackSince;
       const thresholdMs=windowKind==='call'&&reason==='已识别操作按钮，尚未确认触发按钮的牌'?this.unconfirmedPromptPassMs:this.blockedFallbackMs;
       if(this.blockedFallbackFrames>=3&&waitedMs>=thresholdMs&&now-this.blockedFallbackLastAt>=1500&&typeof this.adapter?.sendClick==='function'){
+        const clickFrame=(frame===this.adapter?.latest?frame:(this.rawFrame===this.adapter?.latest?this.rawFrame:this.adapter?.latest))??frame;
         if(windowKind==='call'&&passCenter){
           this.blockedFallbackLastAt=now;
           this.blockedFallbackSince=now;
           this.blockedFallbackFrames=0;
           try{
-            await this.adapter.sendClick(this.rawFrame??frame,offsetButtonCenter(passCenter,frame),'ui');
+            const clickPassCenter=Array.isArray(clickFrame?.controls?.PASS?.center)?clickFrame.controls.PASS.center:passCenter;
+            await this.adapter.sendClick(clickFrame,offsetButtonCenter(clickPassCenter,clickFrame),'ui');
             const kind=reason==='已识别操作按钮，尚未确认触发按钮的牌'?'unconfirmed_prompt_timeout_pass':'blocked_call_timeout_pass';
-            await this.record({kind,frame:frame.id,waitedMs:Math.round(waitedMs),reason});
-            return {status:kind,frame:frame.id,waitedMs:Math.round(waitedMs)};
+            await this.record({kind,frame:clickFrame.id,waitedMs:Math.round(waitedMs),reason});
+            return {status:kind,frame:clickFrame.id,waitedMs:Math.round(waitedMs)};
           }catch(clickError){
-            await this.record({kind:'input_rejected_before_down',action:'PASS',frame:frame.id,reason:`鸣牌窗口阻塞超时自动点过失败：${clickError.message}`});
+            await this.record({kind:'input_rejected_before_down',action:'PASS',frame:clickFrame.id,reason:`鸣牌窗口阻塞超时自动点过失败：${clickError.message}`});
           }
         }else if(windowKind==='discard'){
-          const target=rightmostHandTarget(h);
+          const clickHand=(clickFrame?.hand?.tiles?.length||clickFrame?.hand?.face_boxes?.length)?clickFrame.hand:h;
+          const normTile=t=>typeof t==='string'?t.replace(/^([WBT])0$/,'$15'):null;
+          let target=null;
+          const riichiOpps=[...declaredSeats(this.session?.requests)].filter(s=>s!==this.session?.seat);
+          if(riichiOpps.length&&Array.isArray(clickHand?.tiles)&&clickHand.tiles.length){
+            const genbutsuBySeat=new Map(riichiOpps.map(s=>[s,new Set()]));
+            for(const q of this.session?.requests??[]){
+              const w=q?.state?.split(/\s+/)??[];
+              if(w[0]!=='3')continue;
+              const s=Number(w[1]);
+              if(!genbutsuBySeat.has(s))continue;
+              const tile=['PLAY','LIZHI'].includes(w[2])?w[3]:['CHI','PENG'].includes(w[2])?w[6]:null;
+              const nt=normTile(tile);
+              if(nt)genbutsuBySeat.get(s).add(nt);
+            }
+            const seatsMap=clickFrame?.round?.seat_identity?.seats??{};
+            for(const pos of GAME.opponents){
+              const s=seatsMap[pos];
+              if(!genbutsuBySeat.has(s))continue;
+              for(const rt of clickFrame?.rivers?.[pos]?.tiles??[]){
+                const nt=normTile(rt?.tile);
+                if(nt)genbutsuBySeat.get(s).add(nt);
+              }
+            }
+            const sets=[...genbutsuBySeat.values()];
+            const withCenter=clickHand.tiles.filter(t=>t?.tile&&Array.isArray(t.center)&&t.center.length>=2);
+            const safeAll=withCenter.findLast(t=>sets.every(set=>set.has(normTile(t.tile))));
+            const safeAny=safeAll??withCenter.findLast(t=>sets.some(set=>set.has(normTile(t.tile))));
+            if(safeAny)target={center:safeAny.center,tile:safeAny.tile,genbutsu:true};
+          }
+          target??=rightmostHandTarget(clickHand);
           if(target){
             this.blockedFallbackLastAt=now;
             this.blockedFallbackSince=now;
             this.blockedFallbackFrames=0;
             try{
-              await this.adapter.sendClick(this.rawFrame??frame,fixedHandClickCenter(target.center,this.rawFrame??frame),'tile');
-              await this.record({kind:'blocked_discard_timeout_tsumogiri',frame:frame.id,waitedMs:Math.round(waitedMs),reason,tile:target.tile});
-              return {status:'blocked_discard_timeout_tsumogiri',frame:frame.id,waitedMs:Math.round(waitedMs),tile:target.tile};
+              await this.adapter.sendClick(clickFrame,fixedHandClickCenter(target.center,clickFrame),'tile');
+              await this.record({kind:'blocked_discard_timeout_tsumogiri',frame:clickFrame.id,waitedMs:Math.round(waitedMs),reason,tile:target.tile,...(target.genbutsu?{genbutsu:true}:{})});
+              return {status:'blocked_discard_timeout_tsumogiri',frame:clickFrame.id,waitedMs:Math.round(waitedMs),tile:target.tile,...(target.genbutsu?{genbutsu:true}:{})};
             }catch(clickError){
-              await this.record({kind:'input_rejected_before_down',action:target.tile?`PLAY ${target.tile}`:'TSUMOGIRI',frame:frame.id,reason:`弃牌窗口阻塞超时自动摸切失败：${clickError.message}`});
+              await this.record({kind:'input_rejected_before_down',action:target.tile?`PLAY ${target.tile}`:'TSUMOGIRI',frame:clickFrame.id,reason:`弃牌窗口阻塞超时自动摸切失败：${clickError.message}`});
             }
           }
         }
@@ -494,6 +546,7 @@ export class LiveCycle {
       this.special.reportDiscardDecision=(action,metrics,frame,telemetry,decision_options=null)=>this.record({kind:'post_call_discard_decision',decisionId,action,metrics,telemetry,...(decision_options?{decision_options}:{}),waits:discardWaits(frame,waitHistory(session),action)});
       this.special.reportReplacement=(requested,actual)=>this.record({kind:'default_action_replacement',decisionId,requested,actual});
       const result=await advanceStaged(adapter,session,this.special,{minDecisionMs:this.minDecisionMs,signal:this.signal});
+      if(this.special.latest)this.rawFrame=this.special.latest;
       if(result.status==='waiting_round_frame')return result;
       if(result.status==='match_ended'){
         this.autoWinGuard?.reset();
@@ -552,6 +605,7 @@ export class LiveCycle {
       const autoKitaChaining=result.status==='waiting_kong_effect'&&this.special.decision.output.response==='KITA Z4'&&/自动拔北|连续拔北/.test(result.reason??'');
       if(result.status.startsWith('waiting_')&&!this.special.callObserved&&performance.now()-this.special.started>(autoKitaChaining?5000:1200)){
         let current=(this.special.latest?.hand?.complete?this.special.latest:null)??await adapter.inspect({meld_count:this.special.before.hand.meld_count??0,phase:'auto',auto_meld_count:true,observeSettlement:true});
+        if(current&&current===adapter.latest)this.rawFrame=current;
         current=recoverOwnKong(this.special,current);
         if(['CHI','PENG'].includes(this.special.decision.output.response.split(' ')[0])&&!this.special.discardDecision){
           const oldSpecial=this.special;
@@ -639,7 +693,7 @@ export class LiveCycle {
       }
       return {status:'observing_settlement',frame:raw.id};
     }
-    if(raw.result_page?.kind==='own-win-settlement'){
+    if(['own-win-settlement','other-win-settlement','match-result'].includes(raw.result_page?.kind)){
       this.autoWinGuard?.reset();
       this.boundaryTracker.markSettlement();
       return {status:'observing_settlement',frame:raw.id};
@@ -656,7 +710,8 @@ export class LiveCycle {
       void session.endStreamHand?.('round_boundary').catch(()=>{});
       return {status:'round_boundary',frame:raw.id,...boundary,proof:this.passiveCandidate??null};
     }
-    const abnormalExit=this.boundaryTracker.observe(this.anchor.before,raw,{resetBaseline:this.pending?.before??this.publicFrame??this.anchor.before});
+    const rawResetBaseline=this.pending?.before??this.publicFrame??this.anchor.before;
+    const abnormalExit=this.boundaryTracker.observe(this.anchor.before,raw,{resetBaseline:preserveSaneRemaining(rawResetBaseline,this.anchor.before)});
     if(abnormalExit){
       if(abnormalExit.status==='waiting_round_frame')return abnormalExit;
       this.autoWinGuard?.reset();
@@ -696,6 +751,8 @@ export class LiveCycle {
         this.adapter.callWaitEvidence?.forgetCorrectedDiscard(seat,fix.slot);
         const q=raw.opponent_hand_constraints;
         if(q?.constraints)raw.opponent_hand_constraints={...q,constraints:q.constraints.filter(c=>c.discard?.seat!==seat||c.discard.river_index!==fix.slot)};
+        if(q?.evidence)raw.opponent_hand_constraints={...q,evidence:q.evidence.filter(e=>e.discard?.seat!==seat||e.discard.river_index!==fix.slot)};
+        session.opponentHandConstraints=raw.opponent_hand_constraints;
         await this.record({kind:'observed_discard_corrected',frame:raw.id,previous:fix.was,state:fix.state,index:fix.index,slot:fix.slot,historical:!!fix.historical});
         session.syncStreamState?.('observed_discard_corrected');
       }
@@ -726,30 +783,36 @@ export class LiveCycle {
         await this.record({kind:'kita_discard_observed',draw:played.draw,draws:played.draws,orderKnown:played.orderKnown,action:played.actual,frame:raw.id});
         return this.stepOnce(raw);
       }
-      if(!decision.singleNorth&&automaticNorthDraw(raw,adapter.autoKitaOutput,raw.hand?.tiles?.at(-1)?.tile))
+      const selfRiichi=this.riichiPassive===true||declaredSeats(session.requests).has(session.seat);
+      if(!decision.singleNorth&&automaticNorthDraw(raw,adapter.autoKitaOutput,raw.hand?.tiles?.at(-1)?.tile,{riichi:selfRiichi}))
         return this.waitForEvidence(raw,'已继续拔北，等待自动拔北完成');
       kitaDraw.chainLagSince??=performance.now();
       kitaDraw.chainLagFrames=(kitaDraw.chainLagFrames??0)+1;
       const allowWallLag=performance.now()-kitaDraw.chainLagSince>=350||kitaDraw.chainLagFrames>=2;
-      const kitaFrame=this.riverObservations?this.riverObservations.apply(raw):raw;
+      const kitaRaw=this.meldObservations?this.meldObservations.apply(raw):raw;
+      const kitaFrame=this.riverObservations?this.riverObservations.apply(kitaRaw):kitaRaw;
       const chain=verifiedNorthChain(before,kitaFrame,decision.visibleHand,session.seat,{allowWallLag});
       if(!chain)return this.waitForEvidence(raw,'已继续拔北，等待补摸手牌读全');
       session.observeVerified({verified:true,requests:chain.extra},raw.hand.tiles.slice(0,-1).map(t=>t.tile));
       adapter.kitaEvidence?.observe(raw);
       this.rinshanFrame=raw;
-      this.snapshotEvent=chain.request;this.kongDraw=null;this.publicFrame=raw;this.consumed=[];
+      this.snapshotEvent=chain.request;this.kongDraw=null;this.publicFrame=preserveSaneRemaining(raw,this.publicFrame??this.anchor?.before);this.consumed=[];
       return this.stepOnce(raw);
     }
     const riichiAutoPlay=this.passiveRiichi(raw);
-    if(!riichiAutoPlay||!GAME.sanma||adapter.kokushiRoute?.active)this.passiveKitaOffer=null;
-    if(await adapter.kokushiRoute?.disableAutoNorth(raw,adapter))return {status:'waiting_auto_kita_off',frame:raw.id};
+    const selfRiichiNow=riichiAutoPlay||this.riichiPassive===true||declaredSeats(session.requests).has(session.seat);
+    if(!riichiAutoPlay||!GAME.sanma||isManualNorthOnly(adapter,{riichi:true}))this.passiveKitaOffer=null;
+    if(await disableAutoNorthIfNeeded(raw,adapter,{riichi:selfRiichiNow}))return {status:'waiting_auto_kita_off',frame:raw.id};
     if(!riichiAutoPlay)await this.onDecisionButtons?.();
     raw.rinshan_verified=sameRinshanDraw(raw,this.kongDraw?.frame??this.rinshanFrame);
     if(Number.isFinite(raw.captureStartedMono))start=Math.min(start,raw.captureStartedMono);
-    if(!this.riverObservations){this.riverObservations=new RiverObservationCache();this.riverObservations.apply(this.anchor.before);}
-    completeDecodedRivers(raw);
-    let cached=this.riverObservations.apply(raw);
-    let frame=trackOccludedRivers(this.pending?.before??this.kongDraw?.frame??this.publicFrame??this.anchor.before,cached);
+    if(!this.meldObservations){this.meldObservations=new MeldObservationCache();this.meldObservations.apply(this.anchor.before);}
+    const meldApplied=this.meldObservations.apply(raw);
+    if(!this.riverObservations){this.riverObservations=new RiverObservationCache();this.riverObservations.apply(this.meldObservations.apply(this.anchor.before));}
+    completeDecodedRivers(meldApplied);
+    let cached=this.riverObservations.apply(meldApplied);
+    const prevBase=this.pending?.before??this.kongDraw?.frame??this.publicFrame??this.anchor.before;
+    let frame=trackOccludedRivers(this.meldObservations.apply(prevBase),cached);
     // Do not spend another recognition pass on identical, possibly occluded
     // pixels. Publish confirmed events now; the next fresh frame repairs gaps.
     const tracked=Object.entries(frame.rivers??{}).flatMap(([position,r])=>(r.tiles??[]).filter(t=>t.tracking).map(t=>({position,tile:t.tile,center:t.center,source:t.tracking.source})));
@@ -759,8 +822,6 @@ export class LiveCycle {
     this.lastTrackingSignature=trackingSignature;
     this.frame=frame;session.discardObservation=frame;
     session.opponentHandConstraints=frame.opponent_hand_constraints;
-    if(!this.meldObservations){this.meldObservations=new MeldObservationCache();this.meldObservations.apply(this.anchor.before);}
-    frame=this.meldObservations.apply(frame);this.frame=frame;
     const recentObservation=this.lastDecisionObservation;
     this.lastDecisionObservation=structuredClone(frame);
     this.reactionObservations??=new ReactionObservationCache();
@@ -785,7 +846,7 @@ export class LiveCycle {
     }
     if(visibleRequests.length)await this.record({kind:'visible_public_events',frame:frame.id,requests:visibleRequests,source:'visible-position-diff'});
     if(riichiAutoPlay){
-      this.kongDraw=null;this.publicFrame=structuredClone(frame);
+      this.kongDraw=null;this.publicFrame=preserveSaneRemaining(structuredClone(frame),this.publicFrame??this.anchor?.before);
       const guard=await this.autoWinGuard.evaluate(frame,{session,adapter,riichi:true,record:e=>this.record(e)});
       if(guard.action==='wait')return {status:guard.status,winKind:guard.winKind,frame:frame.id};
       if(guard.action==='auto_win_toggle')return {status:guard.status,frame:frame.id};
@@ -794,7 +855,7 @@ export class LiveCycle {
       // Passive riichi still has client toggles to confirm/enable/retry.
       // Publish this frame's events first, then service them before yielding.
       if(await this.updateAutoWin(frame))return {status:this.autoInputStatus??'auto_win_sent',frame:frame.id};
-      if(GAME.sanma&&!adapter.kokushiRoute?.active){
+      if(GAME.sanma&&!isManualNorthOnly(adapter,{riichi:true})){
         const northCount=raw.hand?.complete&&!raw.hand.rejected?.length?raw.hand.tiles.filter(t=>t.tile==='Z4').length:null;
         const key=JSON.stringify([roundIdentity(raw),raw.kita?.self?.count,northCount]);
         if(raw.controls?.KITA?.center){
@@ -859,22 +920,26 @@ export class LiveCycle {
           this.pending=null;this.special=null;adapter.call=null;this.publicFrame=null;this.opening=null;this.snapshotEvent=null;this.consumed=[];
           if(multiple){
             session.observeVerified({verified:true,requests:proof.extra},raw.hand.tiles.slice(0,-1).map(t=>t.tile));
-            this.kongDraw=null;this.snapshotEvent=proof.request;this.publicFrame=raw;
+            this.kongDraw=null;this.snapshotEvent=proof.request;this.publicFrame=preserveSaneRemaining(raw,this.publicFrame??this.anchor?.before);
           }else this.kongDraw={...proof,decision:actual,before:inputFrame};
           await this.record({kind:'default_action_replacement',requested:p.decision.output.response,actual:'KITA Z4',frame:raw.id});
           return this.stepOnce(raw);
         }
       }
-      const stableFrame=p.lastRetryObservation;
-      p.lastRetryObservation=structuredClone(raw);
-      const retryProven=unchangedDiscard(p.decision,inputFrame,raw,{stableFrame});
+      const lastAttemptAt=p.lastRetryAt??p.sentAt??p.started;
+      const postAttempt=!Number.isFinite(raw.captureStartedMono)||raw.captureStartedMono>=lastAttemptAt;
+      const stableFrame=postAttempt?p.lastRetryObservation:null;
+      if(postAttempt)p.lastRetryObservation=structuredClone(raw);
+      const retryOpts={stableFrame,requireStable:true,ownPrompt:Boolean(p.decision.riichiKongPassOnly)};
+      const retryProven=postAttempt&&unchangedDiscard(p.decision,inputFrame,raw,retryOpts);
       if(retryProven){
-        const fresh=raw.id!==p.lastRetryFrame&&(!p.lastRetryAt||!Number.isFinite(raw.captureStartedMono)||raw.captureStartedMono>=p.lastRetryAt);
-        if(fresh&&(!p.lastRetryAt||performance.now()-p.lastRetryAt>=800)){
+        const fresh=raw.id!==(p.lastRetryFrame??inputFrame.id)&&postAttempt;
+        if(fresh&&performance.now()-lastAttemptAt>=800){
           if(this.signal?.aborted)return {status:'stopped',pending:!!(this.pending||this.special)};
           const retryStarted=performance.now();
           const receipt=await adapter.execute({...p.decision,observationId:raw.id,retryInput:true},raw);
           p.lastRetryAt=performance.now();p.lastRetryFrame=raw.id;p.firstUnconfirmedAt=p.lastRetryAt;
+          p.lastRetryObservation=null;
           p.discardRetryCount=(p.discardRetryCount??0)+1;
           await this.record({kind:'verified_unchanged_discard_retry',decisionId:p.decision.input?.call_search?.id,action:p.decision.output.response,before:inputFrame.id,after:raw.id,receipt,retryCount:p.discardRetryCount,operationMs:performance.now()-retryStarted,totalMs:performance.now()-p.started,withinBudget:performance.now()-p.started<=5000});
           return {status:'discard_retry_sent'};
@@ -971,19 +1036,20 @@ export class LiveCycle {
             return {status:'waiting_discard_river',frame:raw.id};
           }
           p.firstUnconfirmedAt??=performance.now();
-          const retryReady=performance.now()-(p.lastRetryAt??p.sentAt??p.started)>=800&&
-            raw.id!==p.lastRetryFrame&&(!p.lastRetryAt||!Number.isFinite(raw.captureStartedMono)||raw.captureStartedMono>=p.lastRetryAt);
-          if(retryReady&&unchangedDiscard(p.decision,p.before,raw,{stableFrame})){
+          const retryReady=postAttempt&&performance.now()-lastAttemptAt>=800&&
+            raw.id!==(p.lastRetryFrame??p.before.id);
+          if(retryReady&&unchangedDiscard(p.decision,p.before,raw,retryOpts)){
             if(this.signal?.aborted)return {status:'stopped',pending:!!(this.pending||this.special)};
             const retryStarted=performance.now();
             const receipt=await adapter.execute({...p.decision,observationId:raw.id,retryInput:true},raw);
             p.lastRetryAt=performance.now();p.lastRetryFrame=raw.id;p.firstUnconfirmedAt=p.lastRetryAt;
+            p.lastRetryObservation=null;
             p.discardRetryCount=(p.discardRetryCount??0)+1;
             const totalMs=performance.now()-p.started;
             await this.record({kind:'verified_unchanged_discard_retry',decisionId:p.decision.input?.call_search?.id,action:p.decision.output.response,before:p.before.id,after:raw.id,receipt,retryCount:p.discardRetryCount,operationMs:performance.now()-retryStarted,totalMs,withinBudget:totalMs<=5000});
             return {status:'discard_retry_sent'};
           }
-          if(unchangedDiscard(p.decision,p.before,raw,{stableFrame}))return {status:'waiting_discard_effect'};
+          if(unchangedDiscard(p.decision,p.before,raw,{stableFrame,ownPrompt:Boolean(p.decision.riichiKongPassOnly)}))return {status:'waiting_discard_effect'};
           return this.recoverTransaction(frame,error.message,p);
           }
         }
@@ -1067,13 +1133,21 @@ export class LiveCycle {
         }
         return this.waitForEvidence(frame,'默听摸北等待自摸或拔北按钮');
       }else{
+        const selfRiichi=this.riichiPassive===true||declaredSeats(session.requests).has(session.seat);
+        if(hasOtherKitaBlockingAction(raw,{riichi:selfRiichi})){
+          this.automaticNorth=null;
+          await this.record({kind:'auto_kita_paused_other_action',frame:raw.id,controls:Object.keys(raw.controls??{})});
+          return this.stepOnce(raw);
+        }
         const center=stalledKitaButton(p,raw);
         if(center){
           await adapter.sendClick(raw,center,'ui');
+          noteManualKitaClick(adapter,raw);
           await this.record({kind:'auto_kita_fallback_click',action:'KITA Z4',frame:raw.id});
         }else if(raw.auto_kita?.verified&&!raw.auto_kita.enabled){
           this.autoKita??=new AutoKita();
           const sent=await this.autoKita.update(raw,adapter,{kitaDecision:true});
+          if(sent){p.manualKitaAt=performance.now();delete p.kitaOffer;}
           if(sent)await this.record({kind:'auto_kita_enable_sent',frame:raw.id});
           if(this.autoKita.confirmedNow)await this.record({kind:'auto_kita_confirmed',frame:raw.id});
         }
@@ -1127,7 +1201,7 @@ export class LiveCycle {
         }
       }
     }
-    let span,publicMode=!!this.publicFrame;
+    let span,publicMode=!!this.publicFrame,usedCurrentHandDecision=false;
     if(this.publicFrame)this.publicFrame=repairAnchorEvidence(this.publicFrame,frame);
     if(this.anchor?.before)this.anchor.before=repairAnchorEvidence(this.anchor.before,frame);
     const visibleTurn=!pendingManualDecision&&!recoveredPon&&frame.hand.tiles.length===14-3*frame.own_melds.groups.length&&!this.kongDraw&&!this.opening&&!this.snapshotEvent
@@ -1154,7 +1228,7 @@ export class LiveCycle {
       }
       else if(this.snapshotEvent){span={requests:[this.snapshotEvent]};publicMode=true;}
       else if(this.opening){
-        try{span=openingPrefix(frame,{allowPending:true});}
+        try{span=openingPrefix(frame,{allowPending:true});this.adapter.kitaEvidence?.observe(frame);}
         catch(error){
          if(error.code!=='OPENING_PASSED'||!this.publicFrame)throw error;
          span=publicContinuation(this.publicFrame,frame,session);this.opening=null;
@@ -1225,7 +1299,7 @@ export class LiveCycle {
         if(/^3 [0-3] (PLAY|LIZHI|CHI|PENG|BUGANG|KITA) /.test(event?.state??'')&&matchesCallButtons(frame,event)){
           span={requests:[event],reuseObserved:true};publicMode=true;
           this.opening=null;this.openingConsumed=[];this.consumed=[];
-          this.publicFrame=frame;
+          this.publicFrame=preserveSaneRemaining(frame,this.publicFrame??this.anchor?.before);
         }
       }
       if(!span.reuseObserved&&frame.controls?.PASS&&!/^3 [0-3] (PLAY|LIZHI|CHI|PENG|BUGANG|KITA) /.test(outstanding.at(-1)?.state??'')&&!outstanding.at(-1)?.state?.startsWith('2 '))
@@ -1236,7 +1310,31 @@ export class LiveCycle {
        if(error.code==='COMMITTED_PREFIX_CONFLICT')throw error;
        return this.waitForEvidence(frame,error.message);
       }
+      // Never zero-wait degrade into current_hand_decision when an unrecorded
+      // opponent riichi signal (sideways tile or newly raised riichi_sticks)
+      // has not yet entered session.requests or span.requests.
+      const priorDeclared=declaredSeats(session.requests);
+      const spanDeclared=declaredSeats(span.requests);
+      const seatsMap=frame.round?.seat_identity?.seats??{};
+      const hasUnrecordedSideways=GAME.opponents.some(pos=>{
+        const s=seatsMap[pos];
+        return Number.isInteger(s)&&!priorDeclared.has(s)&&!spanDeclared.has(s)&&frame.rivers?.[pos]?.tiles?.some(t=>t?.sideways===true);
+      });
+      const prevSticks=(this.publicFrame??this.anchor?.before)?.round?.counters?.riichi_sticks;
+      const curSticks=frame.round?.counters?.riichi_sticks;
+      const sticksIncreased=Number.isInteger(prevSticks)&&Number.isInteger(curSticks)&&curSticks>prevSticks&&spanDeclared.size===0;
+      if(hasUnrecordedSideways||sticksIncreased){
+        const rKey=`${JSON.stringify(roundIdentity(frame))}:unrecorded_riichi`;
+        const now=performance.now();
+        if(this.unrecordedRiichiWait?.key!==rKey)this.unrecordedRiichiWait={key:rKey,since:now};
+        if(now-this.unrecordedRiichiWait.since<650){
+          return this.waitForEvidence(frame,'等待确认新增对手立直');
+        }
+      }else{
+        this.unrecordedRiichiWait=null;
+      }
       publicMode=true;
+      usedCurrentHandDecision=true;
       this.opening=null;this.openingConsumed=[];
       await this.record({kind:'current_hand_decision',frame:frame.id,reason:error.message,requests:span.requests,historyPreserved:true});
     }
@@ -1251,7 +1349,7 @@ export class LiveCycle {
     }
     const all=span.requests;
     const remaining=riichiEvents(this.opening?all.slice((this.openingConsumed??[]).length):publicMode?all:all.slice(this.consumed.length),span.reuseObserved?session.requests?.slice(0,-1):session.requests);
-    if(!remaining.length){if(publicMode&&span.alignSnapshotRiver)this.publicFrame=frame;return {status:'observing'};}
+    if(!remaining.length){if(publicMode&&span.alignSnapshotRiver)this.publicFrame=preserveSaneRemaining(frame,this.publicFrame??this.anchor?.before);return {status:'observing'};}
     if(frame.controls?.PASS&&remaining.at(-1)?.state?.startsWith('3 ')&&!matchesCallButtons(frame,remaining.at(-1)))return {status:'retry_fresh_observation'};
     if(!span.reuseObserved)await this.reportVisibleEvents({...span,requests:remaining},frame,publicMode);
     const event=remaining.at(-1),own=event.state.startsWith('2 ')||!!recoveredPon||event.observedCallBeforeDiscard===true;
@@ -1337,7 +1435,7 @@ export class LiveCycle {
       if(guard.action==='recovered'&&guard.rescanned)return this.stepOnce(guard.rescanned);
     }
     if(!own&&!reaction){
-      if(publicMode||span.verified||span.gameConfirmed){session.observeVerified({verified:true,requests:remaining},frame.hand.tiles.map(t=>t.tile));this.observedTail=newObservedTail(session,frame);this.snapshotEvent=null;if(this.opening)this.openingConsumed=all.map(r=>r.state);this.publicFrame=frame;this.consumed=[];await this.record({kind:'public_events',frame:frame.id,requests:remaining});}
+      if(publicMode||span.verified||span.gameConfirmed){session.observeVerified({verified:true,requests:remaining},frame.hand.tiles.map(t=>t.tile));this.observedTail=newObservedTail(session,frame);this.snapshotEvent=null;if(this.opening)this.openingConsumed=all.map(r=>r.state);this.publicFrame=preserveSaneRemaining(frame,this.publicFrame??this.anchor?.before);this.consumed=[];await this.record({kind:'public_events',frame:frame.id,requests:remaining});}
       return {status:'observing'};
     }
     const melds=recoveredPon||event.observedCallBeforeDiscard?[]:canonicalMelds(frame,'self',frame.own_melds);
@@ -1378,9 +1476,38 @@ export class LiveCycle {
     else if(event.observedCallBeforeDiscard)expected.splice(0,expected.length,...(session.ledger?.hand??[]));
     else if(own)expected.pop();
     const checkpoint={requests:session.requests?.slice(),responses:session.responses?.slice(),ledger:structuredClone(session.ledger)};
+    const roundKeyStr=JSON.stringify(roundIdentity(frame));
+    const seatsMap=frame.round?.seat_identity?.seats??{};
+    const leftSeat=seatsMap.left;
+    const hasLeftRiichi=obs=>Boolean(obs?.leftRiichi===true||obs?.rivers?.left?.tiles?.some(t=>t?.sideways===true));
+    const hasOppRiichi=(obs,pos)=>pos==='left'?hasLeftRiichi(obs):Boolean(obs?.rivers?.[pos]?.tiles?.some(t=>t?.sideways===true));
+    this.oppRiichiInterruptedKeys??=new Set();
+    const knownDeclared=declaredSeats([...(session.requests??[]),...previous]);
+    const unriichiOpponents=GAME.opponents
+      .map(pos=>({pos,seat:seatsMap[pos],key:Number.isInteger(seatsMap[pos])?`${roundKeyStr}:${seatsMap[pos]}`:null}))
+      .filter(({pos,seat,key})=>Number.isInteger(seat)&&key&&!knownDeclared.has(seat)&&!hasOppRiichi(frame,pos)&&!this.oppRiichiInterruptedKeys.has(key));
+    const findNewOppRiichi=obs=>{
+      if(!obs)return null;
+      for(const opp of unriichiOpponents){
+        if(hasOppRiichi(obs,opp.pos))return opp;
+      }
+      return null;
+    };
+    const watchOppRiichi=Boolean((ownDraw||reaction)&&unriichiOpponents.length>0);
+    const watchLeftEntry=unriichiOpponents.find(o=>o.pos==='left')??null;
+    const watchLeftRiichi=Boolean((ownDraw||reaction)&&watchLeftEntry);
+    const leftDiscardUnconfirmed=Boolean(watchLeftRiichi&&(usedCurrentHandDecision||span.estimated||!previous.some(r=>r?.state?.startsWith(`3 ${leftSeat} `))));
+    let leftProbeAbort=null,oppRiichiDetected=null,leftProbeSeq=adapter.captureSequence??0,leftProbeCount=0;
+    const decideAbort=new AbortController();
+    const onOuterAbort=()=>decideAbort.abort(this.signal?.reason);
+    if(this.signal){
+      if(this.signal.aborted)decideAbort.abort(this.signal.reason);
+      else this.signal.addEventListener('abort',onOuterAbort,{once:true});
+    }
     let decision,recognized,latestBeforeSearch=adapter.latest;
     try{
-      if(!adapter.kokushiRoute?.active&&ownDraw&&automaticNorthDraw(frame,adapter.autoKitaOutput,event.state.split(' ')[1]))
+      const selfRiichi=this.riichiPassive===true||declaredSeats(session.requests).has(session.seat);
+      if(!isManualNorthOnly(adapter,{riichi:selfRiichi})&&ownDraw&&automaticNorthDraw(frame,adapter.autoKitaOutput,event.state.split(' ')[1],{riichi:selfRiichi}))
         return this.waitForAutomaticNorth(frame,span.reuseObserved?[]:remaining);
       session.observeVerified({verified:true,requests:previous},expected);
       if(recoveredPon&&!this.ponWatch.reported){
@@ -1392,15 +1519,17 @@ export class LiveCycle {
       if(ownDraw&&typeof adapter.probeControls==='function'){
         const preview=decisionPolicy(request,session.context,session.seat,frame,[...(session.requests??[]),request],hand,adapter.kokushiRoute);
         const targetValidact=preview.request.validact;
-        const skipKitaProbe=GAME.sanma&&!adapter.kokushiRoute?.active;
-        if(missingControlsForValidact(targetValidact,this.drawControlWindow.controls,{skipKita:skipKitaProbe}).length>0){
+        const hasOtherKitaActions=GAME.sanma&&hasOtherKitaBlockingAction(frame,{validact:targetValidact,riichi:selfRiichi});
+        const skipKitaProbe=GAME.sanma&&!isManualNorthOnly(adapter,{riichi:selfRiichi})&&!hasOtherKitaActions;
+        const requirePassProbe=Boolean(selfRiichi&&(lockedKong||/(?:^|,)ANGANG\b/.test(targetValidact)));
+        if(missingControlsForValidact(targetValidact,this.drawControlWindow.controls,{skipKita:skipKitaProbe,requirePass:requirePassProbe}).length>0){
           probeAbort=new AbortController();
           const {signal}=probeAbort;
           const windowRef=this.drawControlWindow;
           const startKey=windowRef.key;
           let seq=adapter.captureSequence??0;
           void (async()=>{
-            while(!signal.aborted&&windowRef.key===startKey&&missingControlsForValidact(targetValidact,windowRef.controls,{skipKita:skipKitaProbe}).length>0){
+            while(!signal.aborted&&windowRef.key===startKey&&missingControlsForValidact(targetValidact,windowRef.controls,{skipKita:skipKitaProbe,requirePass:requirePassProbe}).length>0){
               const probed=await adapter.probeControls(seq,{signal});
               if(!probed||signal.aborted||windowRef.key!==startKey)break;
               if(Number.isInteger(probed.sequence))seq=probed.sequence;
@@ -1411,10 +1540,35 @@ export class LiveCycle {
           })().catch(()=>{});
         }
       }
-      decision=await session.decide(request,hand,{reuseObserved:!!span.reuseObserved,signal:this.signal});
+      if(watchLeftRiichi&&typeof adapter.probeLeftRiichi==='function'){
+        leftProbeAbort=new AbortController();
+        const probeSig=leftProbeAbort.signal;
+        void (async()=>{
+          while(!probeSig.aborted&&!decideAbort.signal.aborted){
+            const probed=await adapter.probeLeftRiichi(leftProbeSeq,{signal:probeSig,wait:true});
+            if(!probed||probeSig.aborted||decideAbort.signal.aborted)break;
+            leftProbeCount++;
+            if(Number.isInteger(probed.sequence))leftProbeSeq=probed.sequence;
+            if(hasLeftRiichi(probed)){
+              oppRiichiDetected={source:'probe_during_search',sequence:probed.sequence??null,seat:watchLeftEntry.seat,position:'left',key:watchLeftEntry.key};
+              decideAbort.abort(Object.assign(new Error('Opponent riichi detected during search'),{code:'LEFT_RIICHI_INTERRUPT',softCancel:true}));
+              break;
+            }
+          }
+        })().catch(()=>{});
+      }
+      decision=await session.decide(request,hand,{reuseObserved:!!span.reuseObserved,signal:decideAbort.signal});
     }catch(error){
       // No mouse input has been issued. Retrying a failed calculation must
       // not append the same observed public prefix again.
+      if(oppRiichiDetected&&!this.signal?.aborted){
+        session.pending=null;Object.assign(session,checkpoint);adapter.call=null;
+        session.syncStreamState?.('decision_interrupted_left_riichi',{ponder:false});
+        this.oppRiichiInterruptedKeys.add(oppRiichiDetected.key);
+        this.leftRiichiInterruptedKey=oppRiichiDetected.key;
+        await this.record({kind:'decision_interrupted_left_riichi',stage:'during_search',frame:frame.id,leftSeat:oppRiichiDetected.seat,position:oppRiichiDetected.position,...oppRiichiDetected});
+        return {status:'retry_fresh_observation',reason:'decision_interrupted_left_riichi'};
+      }
       if(!session.pending){Object.assign(session,checkpoint);session.syncStreamState?.('decision_error_rollback',{ponder:false});}
       if(error.name==='AbortError'||this.signal?.aborted)return {status:'stopped',pending:!!(this.pending||this.special)};
       if(error.code==='AUTO_KITA_PENDING')return this.waitForAutomaticNorth(frame,span.reuseObserved?[]:remaining);
@@ -1426,13 +1580,59 @@ export class LiveCycle {
       throw error;
     }finally{
       probeAbort?.abort();
+      leftProbeAbort?.abort();
+      this.signal?.removeEventListener('abort',onOuterAbort);
     }
     if(this.signal?.aborted){
       decision.callSearch?.cancel();
       session.pending=null;Object.assign(session,checkpoint);adapter.call=null;
       return {status:'stopped',pending:!!(this.pending||this.special)};
     }
+    if(watchOppRiichi){
+      if(!oppRiichiDetected&&adapter.latest&&adapter.latest!==latestBeforeSearch&&adapter.latest!==raw){
+        const hit=findNewOppRiichi(adapter.latest);
+        if(hit)oppRiichiDetected={source:'latest_before_input',latestFrame:adapter.latest.id??null,seat:hit.seat,position:hit.pos,key:hit.key};
+      }
+      if(!oppRiichiDetected&&watchLeftRiichi&&leftDiscardUnconfirmed&&leftProbeCount===0&&typeof adapter.probeLeftRiichi==='function'){
+        const checked=await adapter.probeLeftRiichi(leftProbeSeq,{signal:this.signal,wait:false}).catch(()=>null);
+        if(hasLeftRiichi(checked)){
+          oppRiichiDetected={source:'probe_before_input',sequence:checked.sequence??null,seat:watchLeftEntry.seat,position:'left',key:watchLeftEntry.key};
+        }
+      }
+      if(oppRiichiDetected){
+        decision.callSearch?.cancel();
+        session.pending=null;Object.assign(session,checkpoint);adapter.call=null;
+        session.syncStreamState?.('decision_interrupted_left_riichi',{ponder:false});
+        this.oppRiichiInterruptedKeys.add(oppRiichiDetected.key);
+        this.leftRiichiInterruptedKey=oppRiichiDetected.key;
+        await this.afterDecisionInput?.();
+        await this.record({kind:'decision_interrupted_left_riichi',stage:'before_input',frame:frame.id,leftSeat:oppRiichiDetected.seat,position:oppRiichiDetected.position,action:decision.output.response,...oppRiichiDetected});
+        return {status:'retry_fresh_observation',reason:'decision_interrupted_left_riichi'};
+      }
+    }
     decision.observationId=frame.id;
+    if(GAME.sanma){
+      const selfRiichiAfter=this.riichiPassive===true||declaredSeats(session.requests).has(session.seat)||decision.output?.response?.startsWith('LIZHI ');
+      if(decision?.insights?.opponentKokushi?.threat===true){
+        const firstDetected=adapter.opponentKokushiThreat!==true;
+        adapter.opponentKokushiThreat=true;
+        session.opponentKokushiThreat=true;
+        if(!selfRiichiAfter)delete adapter.autoKitaOutput;
+        if(firstDetected){
+          await this.record({kind:'opponent_kokushi_detected',frame:frame.id,opponentKokushi:decision.insights.opponentKokushi});
+          if(!selfRiichiAfter)this.onOpponentKokushiDetected?.(decision.insights.opponentKokushi);
+        }
+        if(!selfRiichiAfter)await disableAutoNorthIfNeeded(adapter.latest??raw,adapter,{riichi:false});
+      }
+      if(!selfRiichiAfter&&isDefenseRoute(decision.metrics,decision.telemetry)){
+        const firstDefense=adapter.defenseManualNorth!==true;
+        adapter.defenseManualNorth=true;
+        session.defenseManualNorth=true;
+        delete adapter.autoKitaOutput;
+        if(firstDefense)await this.record({kind:'defense_manual_north_enabled',frame:frame.id});
+        await disableAutoNorthIfNeeded(adapter.latest??raw,adapter,{riichi:false});
+      }
+    }
     // If a newer frame arrived during search whose hand already changed (e.g. user acted manually),
     // abort before sending stale input so the next step ingests the manual action cleanly.
     // If the multiset is identical but tiles were re-ordered (e.g. client finished auto-sort mid-search),
@@ -1454,18 +1654,37 @@ export class LiveCycle {
     this.ponWatch=GAME.sanma&&reaction&&decision.output.response==='PASS'&&frame.controls.PENG?{decision,before:frame}:null;
     if(lockedPrompt)decision.riichiKongPrompt=true;
     if(ownDraw){
-      const autoKitaEnabled=GAME.sanma&&!!((raw.auto_kita?.verified&&raw.auto_kita.enabled)||adapter.autoKitaOutput?.confirmed||adapter.autoKitaOutput?.requested);
-      const singleNorth=Boolean(decision.singleNorth||adapter.kokushiRoute?.active);
+      const autoKitaEnabled=GAME.sanma&&!!(raw.auto_kita?.verified?raw.auto_kita.enabled:(adapter.autoKitaOutput?.confirmed||adapter.autoKitaOutput?.requested));
+      const drawValidact=decision.input?.requests?.at(-1)?.validact??'';
+      const locked=declaredSeats(decision.input?.requests??session.requests).has(session.seat);
+      const singleNorth=Boolean(decision.singleNorth||isManualNorthOnly(adapter,{riichi:locked}));
+      const riichiKongOnly=Boolean(locked&&(lockedKong||/(?:^|,)ANGANG\b/.test(drawValidact)));
+      const otherKitaBlockingAction=GAME.sanma&&hasOtherKitaBlockingAction(frame,{validact:drawValidact,riichi:locked});
       const execPlan=resolveOwnDrawExecution(decision,this.drawControlWindow.controls,{
-        validact:decision.input?.requests?.at(-1)?.validact??'',
+        validact:drawValidact,
         hand,
-        locked:declaredSeats(decision.input?.requests??session.requests).has(session.seat),
+        locked,
         draw:event.state.trim().split(/\s+/)[1]??null,
         autoKitaEnabled,
         singleNorth,
+        riichiKongOnly,
+        otherKitaBlockingAction,
       });
       if(execPlan.mode==='button'){
         raw.controls=this.drawControlWindow.mergedControls(raw.controls);
+      }else if(execPlan.mode==='manual_kita'){
+        raw.controls=this.drawControlWindow.mergedControls(raw.controls);
+        decision.manualKitaButton=true;
+      }else if(execPlan.mode==='pass_for_play'){
+        raw.controls=this.drawControlWindow.mergedControls(raw.controls);
+        decision.riichiKongPassOnly=true;
+      }else if(execPlan.mode==='degrade_pass'){
+        raw.controls=this.drawControlWindow.mergedControls(raw.controls);
+        decision.output={...decision.output,response:execPlan.actual,degraded_from:execPlan.requested,degraded_reason:execPlan.reason};
+        decision.riichiKongPassOnly=true;
+        session.pending=decision;
+        if(decision.telemetry)decision.telemetry={...decision.telemetry,response:execPlan.actual};
+        await this.record({kind:'action_degraded_no_button',decisionId:decision.input?.call_search?.id,frame:frame.id,requested:execPlan.requested,actual:execPlan.actual,physicalAction:'PASS',reason:execPlan.reason});
       }else if(execPlan.mode==='degrade_play'){
         decision.output={...decision.output,response:execPlan.actual,degraded_from:execPlan.requested,degraded_reason:execPlan.reason};
         session.pending=decision;
@@ -1525,7 +1744,7 @@ export class LiveCycle {
         // if the window expired, publicContinuation advances normally.
         if(!span.reuseObserved)session.observeVerified({verified:true,requests:remaining.map(r=>({...r,validact:null}))},frame.hand.tiles.map(t=>t.tile));
         this.snapshotEvent=null;this.opening=null;this.openingConsumed=[];
-        this.publicFrame=frame;this.consumed=[];this.lastReactionKey=null;
+        this.publicFrame=preserveSaneRemaining(frame,this.publicFrame??this.anchor?.before);this.consumed=[];this.lastReactionKey=null;
       }
       await this.record({kind:'input_rejected_before_down',decisionId:decision.input?.call_search?.id,action:decision.output.response,reason:error.message});
       return {status:'retry_fresh_observation'};

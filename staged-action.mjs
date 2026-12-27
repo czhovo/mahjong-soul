@@ -6,9 +6,10 @@ import {verifyDiscard,verifyLocalDiscard,verifyCalledDiscard,replacedDiscard} fr
 import {ownRiichiAccepted} from './riichi-acceptance.mjs';
 import {riichiSpan} from './riichi-span.mjs';
 import {chainedCallSpan} from './chained-call-span.mjs';
-import {applyKitaDecision} from './auto-kita.mjs';
+import {applyKitaDecision,noteManualKitaClick} from './auto-kita.mjs';
 import {confirmedNorthStock} from './kita-evidence.mjs';
-import {automaticNorthDraw,singleNorthReady,stalledKitaButton,verifiedNorthChain} from './auto-kita-effect.mjs';
+import {declaredSeats} from './confirmed-riichi.mjs';
+import {automaticNorthDraw,singleNorthReady,spareNorthPauseKey,stalledKitaButton,verifiedNorthChain} from './auto-kita-effect.mjs';
 import {observedOwnKitaDiscard} from './observed-own-kita.mjs';
 import {verifyKongDraw} from './kong-transition.mjs';
 import {trackOccludedRivers,RiverObservationCache,MeldObservationCache} from './river-tracking.mjs';
@@ -35,7 +36,8 @@ export async function advanceStaged(adapter,session,pending,options={}){
  return result;
 }
 
-async function advanceStage(adapter,session,pending,options={}){
+async function advanceStage(adapter,session,pending,{minDecisionMs=0,signal=null}={}){
+ const effectiveSignal=signal??adapter.abortSignal;
  const kind=pending.decision.output.response.split(' ')[0];
  const phaseTwo=['CHI','PENG'].includes(kind);
  if(phaseTwo)pending.discardStageStarted??=pending.sentAt??performance.now();
@@ -119,7 +121,9 @@ async function advanceStage(adapter,session,pending,options={}){
  (pending.checkpoints??=[]).push(frame);
  if(pending.checkpoints.length>128)pending.checkpoints.splice(0,pending.checkpoints.length-128);
  if(!frame.hand?.complete||frame.hand.rejected?.length){
-  if(kind==='KITA'&&!pending.decision.singleNorth&&frame.controls?.KITA&&frame.auto_kita?.verified&&!frame.auto_kita.enabled){
+  if(kind==='KITA'&&!pending.decision.singleNorth&&frame.auto_kita?.verified&&!frame.auto_kita.enabled&&
+     (adapter.autoKitaOutput?.requested||frame.controls?.KITA)&&
+     (!pending.decision.manualKitaButton||!frame.controls?.KITA)){
    const toggle=await applyKitaDecision(frame,adapter);
    if(toggle.sent)return {status:'auto_kita_updated',frame:frame.id,toggle};
   }
@@ -157,16 +161,20 @@ async function advanceStage(adapter,session,pending,options={}){
  const stockMulti=kind==='KITA'&&Number.isInteger(oldCount)&&stock?.count>oldCount+1&&confirmedNorthStock(stock);
  const wallMulti=kind==='KITA'&&wallDrop!==null&&wallDrop>1&&wallDrop<=4;
  const multiNorth=stockMulti||wallMulti;
+ const selfRiichi=declaredSeats(session.requests??[]).has(session.seat);
  const autoKitaStillPending=nextDraw=>{
   if(kind!=='KITA'||pending.decision.singleNorth)return false;
-  if(!automaticNorthDraw(frame,adapter.autoKitaOutput,nextDraw))return false;
-  if(nextDraw!=='Z4'&&frame.auto_kita?.verified&&frame.auto_kita.enabled&&frame.controls?.KITA){
-   const pauseKey=JSON.stringify([frame.kita?.self?.count,frame.round?.remaining?.value,frame.hand?.tiles?.map(t=>t.tile)]);
+  if(!automaticNorthDraw(frame,adapter.autoKitaOutput,nextDraw,{riichi:selfRiichi}))return false;
+  if(nextDraw!=='Z4'&&frame.auto_kita?.verified&&frame.auto_kita.enabled){
+   const pauseKey=spareNorthPauseKey(frame);
    if(pending.spareNorthPauseKey!==pauseKey){
     pending.spareNorthPauseKey=pauseKey;
     pending.spareNorthPauseSince=performance.now();
    }
-   if(performance.now()-pending.spareNorthPauseSince>=1000)return false;
+   if(performance.now()-pending.spareNorthPauseSince>=1000){
+    (adapter.autoKitaOutput??={}).pausedKey=pauseKey;
+    return false;
+   }
   }else{
    delete pending.spareNorthPauseKey;
    delete pending.spareNorthPauseSince;
@@ -211,13 +219,15 @@ async function advanceStage(adapter,session,pending,options={}){
     adapter.kitaEvidence?.observe(frame);
     return {status:'kong_confirmed',frame,decision:pending.decision,before:first,request:proof.request,draws:proof.draws,chain:true};
   }
-  const fallback=(!pending.decision.singleNorth||singleNorthReady(frame))&&stalledKitaButton(pending,frame);
+  const fallback=(!pending.decision.singleNorth||singleNorthReady(frame,{requireSpare:pending.decision.requireSpareNorth===true}))&&stalledKitaButton(pending,frame);
   if(fallback){
    const receipt=await adapter.sendClick(frame,fallback,'ui');
-   return {status:'special_button_retried',action:'KITA Z4',frame:frame.id,receipt,reason:'自动拔北超时未生效，回退点击拔北按钮'};
+   noteManualKitaClick(adapter,frame);
+   return {status:'special_button_retried',action:'KITA Z4',frame:frame.id,receipt,reason:pending.decision.manualKitaButton?'手动拔北点击未生效，重试点击拔北按钮':'自动拔北超时未生效，回退点击拔北按钮'};
   }
-  if((!pending.decision.singleNorth&&adapter.autoKitaOutput?.requested)||pending.decision.autoKitaFallback){
+  if(!pending.decision.manualKitaButton&&((!pending.decision.singleNorth&&adapter.autoKitaOutput?.requested)||pending.decision.autoKitaFallback)){
    const toggle=await applyKitaDecision(frame,adapter,{allowKokushiFallback:!!pending.decision.autoKitaFallback});
+   if(toggle.sent){pending.manualKitaAt=performance.now();delete pending.kitaOffer;}
    if(toggle.sent||toggle.confirmedNow)return {status:'auto_kita_updated',frame:frame.id,toggle};
   }
   return {status:'waiting_kong_effect',reason:kongFailure?.message};
@@ -233,16 +243,18 @@ async function advanceStage(adapter,session,pending,options={}){
  // Once the meld was accepted, retry its submitted PLAY from its own unchanged
  // hand. The discard selection overlay may already have disappeared; it is
  // not required to prove that the tile is still waiting to be discarded.
- const stableDiscardFrame=pending.lastDiscardRetryObservation;
- pending.lastDiscardRetryObservation=structuredClone(frame);
+ const lastDiscardAttemptAt=pending.lastDiscardRetryAt??pending.discardStageStarted??pending.sentAt??pending.started;
+ const discardFramePostAttempt=!Number.isFinite(frame.captureStartedMono)||frame.captureStartedMono>=lastDiscardAttemptAt;
+ const stableDiscardFrame=discardFramePostAttempt?pending.lastDiscardRetryObservation:null;
+ if(discardFramePostAttempt)pending.lastDiscardRetryObservation=structuredClone(frame);
  if(phaseTwo&&ownCallExecuted&&pending.discardDecision&&unknown&&['discard','selection'].includes(unknown.phase)&&
     frame.id!==unknown.frame.id&&frame.id!==pending.lastDiscardRetryFrame&&
-    (!pending.lastDiscardRetryAt||performance.now()-pending.lastDiscardRetryAt>=800)&&
-    (!Number.isFinite(frame.captureStartedMono)||frame.captureStartedMono>=(pending.lastDiscardRetryAt??pending.sentAt??pending.started))&&
-    unchangedDiscard(pending.discardDecision,unknown.frame,frame,{stableFrame:stableDiscardFrame})){
+    discardFramePostAttempt&&performance.now()-lastDiscardAttemptAt>=800&&
+    unchangedDiscard(pending.discardDecision,unknown.frame,frame,{stableFrame:stableDiscardFrame,requireStable:true})){
   const retryStarted=performance.now(),decision={...pending.discardDecision,observationId:frame.id,retryInput:true};
   const receipt=await adapter.discard(decision,frame);
   pending.lastDiscardRetryAt=performance.now();pending.lastDiscardRetryFrame=frame.id;
+  pending.lastDiscardRetryObservation=null;
   pending.discardRetryCount=(pending.discardRetryCount??0)+1;
   return {status:'special_discard_retried',action:decision.output.response,
    before:unknown.frame.id,after:frame.id,frame:frame.id,receipt,retryCount:pending.discardRetryCount,
@@ -373,18 +385,14 @@ async function advanceStage(adapter,session,pending,options={}){
       pending.announcedDiscardRevision=result.revision;
     }
     if(discardBefore.acceptedRiichi)adapter.acceptRiichi(discardBefore.acceptedRiichi);
-  if(verifiedDiscardResult&&Number.isFinite(options.minDecisionMs)&&options.minDecisionMs>0){
-    const searchMs=Number.isFinite(pending.discardSearchMs)?pending.discardSearchMs:0;
-    const waitMs=options.minDecisionMs-searchMs;
-    if(waitMs>0){
-      const waitStarted=performance.now();
-      try{await delay(waitMs,undefined,options.signal?{signal:options.signal}:undefined);}catch(error){
-        if(error?.name==='AbortError'||options.signal?.aborted)return {status:'stopped',pending:true};
-        throw error;
+    if(result&&Number.isFinite(minDecisionMs)&&minDecisionMs>0){
+      const searchMs=Number.isFinite(pending.discardSearchMs)?pending.discardSearchMs:0;
+      const waitMs=minDecisionMs-searchMs;
+      if(waitMs>0&&pending.waitedDiscardRevision!==result.revision){
+        await delay(waitMs,undefined,effectiveSignal?{signal:effectiveSignal}:undefined);
+        pending.waitedDiscardRevision=result.revision;
       }
-      pending.discardSearchMs=searchMs+(performance.now()-waitStarted);
     }
-  }
   const operationStarted=performance.now();
   // Keep the original observation for the adapter's latest-frame identity
   // check; retain sourced temporal tracking only in the subsequent anchor.

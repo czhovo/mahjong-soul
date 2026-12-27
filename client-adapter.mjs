@@ -1,5 +1,5 @@
-import {GAME,remainingHands} from './game-rules.mjs';
-import {applyKitaDecision} from './auto-kita.mjs';
+import {GAME,remainingHands,effectiveScheduledWinds,setObservedScheduledWinds} from './game-rules.mjs';
+import {applyKitaDecision,isManualNorthOnly,requestAutoKita,resetOpponentKokushiThreat} from './auto-kita.mjs';
 import {automaticNorthDraw,singleNorthReady} from './auto-kita-effect.mjs';
 import {KitaEvidence} from './kita-evidence.mjs';
 import {reportSavedScreenshot} from './screenshot-log.mjs';
@@ -47,6 +47,7 @@ const freshObservationRequired=message=>Object.assign(Error(message),{code:'FRES
 export class ClientAdapter {
   constructor(sky,window,{python=resolveDefaultPython(),pythonPackages=resolveDefaultPythonPackages(),recognitionTimeoutMs=null,initializationTimeoutMs=15000}={}) {
     this.sky=sky;this.window=window;this.pending=new Map();
+    this.naku=true;
     this.observationLogPath=null;this.observationLogSeq=0;this.lastObservationPruneAt=0;
     this.searchBudget=new SearchBudget();
     if(GAME.sanma)this.kitaEvidence=new KitaEvidence();
@@ -232,9 +233,9 @@ export class ClientAdapter {
     this.points=null;this.pointSeats=null;this.roundStartRiichiSticks=undefined;
     this.call=null;this.publicFrameId=null;this.resetRoundCache=true;
     this.observationLogPath=null;
-    delete this.autoWinOutput;delete this.autoKitaOutput;
+    delete this.autoWinOutput;delete this.autoKitaOutput;resetOpponentKokushiThreat(this);
     this.discardEvidence=new DiscardEvidence();
-    this.callWaitEvidence=new CallWaitEvidence({enabled:this.naku===true,onDetected:event=>this.onCallWaitDetected?.(event)});
+    this.callWaitEvidence=new CallWaitEvidence({enabled:this.naku!==false,onDetected:event=>this.onCallWaitDetected?.(event),onFastPass:record=>this.onCallWaitFastPass?.(record)});
     if(GAME.sanma)this.kitaEvidence=new KitaEvidence();
   }
   acceptRiichi(event){
@@ -345,14 +346,26 @@ export class ClientAdapter {
     this.discardEvidence??=new DiscardEvidence();
     observation.discardMotion=state.captureEvidence?.discardMotion??[];
     this.discardEvidence.update(observation,observation.discardMotion);
-    this.callWaitEvidence??=new CallWaitEvidence({enabled:this.naku===true,onDetected:event=>this.onCallWaitDetected?.(event)});
+    this.callWaitEvidence??=new CallWaitEvidence({enabled:this.naku!==false,onDetected:event=>this.onCallWaitDetected?.(event),onFastPass:record=>this.onCallWaitFastPass?.(record)});
     observation.recognizer_version=result.recognizer_version??this.recognizerVersion;
     result.recognizer_version=observation.recognizer_version;
     observation.capture_stall={active:capture?.stalled===true,lastAt:capture?.lastStallAt??null};
-    this.callWaitEvidence.enabled=this.naku===true;
+    this.callWaitEvidence.enabled=this.naku!==false;
     observation.opponent_hand_constraints=this.callWaitEvidence.observe(observation);
     result.opponent_hand_constraints=observation.opponent_hand_constraints;
     this.kitaEvidence?.observe(observation);
+    const isStartupFixture=this.window?.title==='startup-fixture'||this.window?.title==='startup-sanma';
+    if(!isStartupFixture){
+      if(observation.terminal_phase?.name==='match_end'||observation.start_page?.page==='lobby'){
+        setObservedScheduledWinds(null);
+      }else if(observation.round?.room_mode?.verified===true&&observation.round.room_mode.players===GAME.players){
+        const detected=observation.round.room_mode.scheduled_winds;
+        if((detected===1||detected===2)&&detected!==effectiveScheduledWinds()){
+          setObservedScheduledWinds(detected);
+          this.onRoomModeChanged?.(observation.round.room_mode);
+        }
+      }
+    }
     this.latest=observation;
     if(observation.result_page?.kind==='match-result'&&observation.result_page.screenshot)this.lastMatchArchive=observation.result_page;
     this.searchBudget.observeFrame(observation,layout);
@@ -401,6 +414,54 @@ export class ClientAdapter {
       return {sequence:capture.sequence,controls:result.controls??{},auto_win:result.auto_win,auto_kita:result.auto_kita};
     }catch{return null;}
   }
+  async probeLeftRiichi(afterSequence=this.captureSequence??0,{signal,wait=true}={}){
+    if(!this.captureSource||this.recognitionClosed||signal?.aborted)return null;
+    let capture=null;
+    try{
+      if(!wait&&this.captureSource.latest&&this.captureSource.latest.sequence>afterSequence){
+        capture=this.captureSource.latest;
+      }else{
+        const nextPromise=this.captureSource.next(afterSequence,this.inputCompletedMono??-Infinity);
+        const racers=[nextPromise];
+        let onAbort,timer=null;
+        if(signal){
+          racers.push(new Promise(resolve=>{
+            if(signal.aborted){resolve(null);return;}
+            onAbort=()=>resolve(null);
+            signal.addEventListener('abort',onAbort,{once:true});
+          }));
+        }
+        if(!wait){
+          racers.push(new Promise(resolve=>{timer=setTimeout(()=>resolve(null),120);}));
+        }
+        capture=await Promise.race(racers);
+        if(onAbort)signal.removeEventListener('abort',onAbort);
+        if(timer)clearTimeout(timer);
+        nextPromise.catch(()=>{});
+      }
+    }catch{return null;}
+    if(!capture||signal?.aborted||this.recognitionClosed)return null;
+    const state=capture.state;
+    const screenshot=state?.screenshots?.[0];
+    const frameMemory=state?.captureEvidence?.frameMemory;
+    if(!screenshot||(!screenshot.path&&!frameMemory))return {sequence:capture.sequence,rivers:null,leftRiichi:false};
+    try{
+      const result=await this.withRecognition(async()=>{
+        if(signal?.aborted||this.recognitionClosed)return null;
+        await this.ready;
+        if(this.workerError)return null;
+        return this.recognitionRequest({
+          id:randomUUID(),phase:'rivers',
+          image:frameMemory?null:screenshot.path,
+          frameMemory,capturedAt:capture.capturedAt,
+        });
+      });
+      if(!result)return null;
+      const rivers=result.rivers??null;
+      const leftRiichi=Boolean(rivers?.left?.tiles?.some(t=>t?.sideways===true));
+      return {sequence:capture.sequence,rivers,leftRiichi};
+    }catch{return null;}
+  }
   async refineRivers(observation){return this.withRecognition(()=>this.refineRiversUnlocked(observation));}
   async refineRiversUnlocked(observation){
     if(observation!==this.latest||(!observation.imagePath&&!observation.state?.captureEvidence?.frameMemory))throw Error('Refinement requires latest observation');
@@ -417,7 +478,8 @@ export class ClientAdapter {
   }
   async discard(decision,observation=this.latest){
     if(observation?.controls?.TSUMO||observation?.controls?.RONG||observation?.controls?.HU)throw Object.assign(Error('Win control button visible; refusing to discard'),{inputNotSent:true});
-    if(!this.kokushiRoute?.active&&automaticNorthDraw(observation,this.autoKitaOutput))throw freshObservationRequired('自动拔北中，等待补摸');
+    const isPostCallDiscard=!!this.call||!!decision?.input?.call_search;
+    if(!isPostCallDiscard&&!isManualNorthOnly(this)&&automaticNorthDraw(observation,this.autoKitaOutput))throw freshObservationRequired('自动拔北中，等待补摸');
     if(blocksTsumoDiscard(observation,{kokushiRouteActive:this.kokushiRoute?.active===true}))throw Object.assign(Error('Winning hand observed; wait for auto-win settlement instead of discarding'),{inputNotSent:true});
     if(observation!==this.latest||!observation?.hand.complete)throw freshObservationRequired('Current complete hand required');
     if(decision.observationId!==observation.id)throw freshObservationRequired('Decision is not bound to this input observation');
@@ -450,22 +512,36 @@ export class ClientAdapter {
       screenshotId:frame.screenshotId,controls:frame.controls,
       handLocations:frame.hand.tiles};
   }
+  async passForRiichiKong(decision,observation=this.latest){
+    if(observation?.controls?.TSUMO||observation?.controls?.RONG||observation?.controls?.HU)throw Object.assign(Error('Win control button visible; refusing to pass'),{inputNotSent:true});
+    if(!observation||observation!==this.latest||(!decision.retryInput&&!observation.hand?.complete))throw freshObservationRequired('Current complete hand required');
+    if(decision.observationId!==observation.id)throw freshObservationRequired('Decision is not bound to this input observation');
+    const [action,,...extra]=decision.output.response.trim().split(/\s+/);
+    if(action!=='PLAY'||extra.length)throw Error('Expected PLAY decision for riichi kong skip');
+    if(observation.hand?.complete&&!same(decision.visibleHand,observation.hand.tiles.map(t=>t.tile)))throw freshObservationRequired('Decision hand differs from current frame');
+    const control=observation.controls?.PASS;
+    if(!control)throw freshObservationRequired('立直后暗杠跳过按钮未就绪，禁止点击手牌');
+    return this.sendClick(observation,offsetButtonCenter(control.center,observation),decision.retryInput?'retry':'ui');
+  }
   async execute(decision,frame=this.latest,publicState){
     if(this.call)throw Error('Finish the pending call before another decision');
     const kind=decision.output.response.trim().split(/\s+/)[0];
     if(GAME.sanma&&kind==='CHI')throw Error('三人场不能吃牌');
-    if(kind==='PLAY')return this.discard(decision,frame);
+    if(kind==='PLAY')return decision.riichiKongPassOnly?this.passForRiichiKong(decision,frame):this.discard(decision,frame);
     if(kind==='PASS')return this.pass(decision,frame);
     if(!['CHI','PENG','LIZHI','GANG','ANGANG','BUGANG','KITA'].includes(kind))throw Error(`Action not implemented: ${kind}`);
     if(decision.observationId!==frame?.id)throw freshObservationRequired('Decision is not bound to this input observation');
     let sequence,target;
-    const singleNorth=kind==='KITA'&&(decision.singleNorth||this.kokushiRoute?.active);
-    if(singleNorth&&!singleNorthReady(frame)){
-      throw freshObservationRequired('国士无双路线单次拔北按钮未就绪，禁止开启自动拔北');
+    const singleNorth=kind==='KITA'&&(decision.singleNorth||isManualNorthOnly(this));
+    const requireSpare=this.kokushiRoute?.active===true;
+    if(singleNorth&&!singleNorthReady(frame,{requireSpare})){
+      const label=this.kokushiRoute?.active?'国士无双路线':this.opponentKokushiThreat?'对手疑似国士无双':'防守路线';
+      throw freshObservationRequired(`${label}单次拔北按钮未就绪，禁止开启自动拔北`);
     }
-    const useSingleNorthButton=singleNorth&&singleNorthReady(frame);
-    const useAutoKita=kind==='KITA'&&GAME.sanma&&!singleNorth&&!useSingleNorthButton;
-    if(useSingleNorthButton)decision.singleNorth=true;
+    const useSingleNorthButton=singleNorth&&singleNorthReady(frame,{requireSpare});
+    const useManualKitaButton=kind==='KITA'&&decision.manualKitaButton===true;
+    const useAutoKita=kind==='KITA'&&GAME.sanma&&!singleNorth&&!useSingleNorthButton&&!useManualKitaButton;
+    if(useSingleNorthButton){decision.singleNorth=true;if(requireSpare)decision.requireSpareNorth=true;}
     try{
       const observation=this.callObservation(frame,publicState);
       if(GAME.sanma)observation.kitaCount=frame.kita?.self?.count;
@@ -499,7 +575,9 @@ export class ClientAdapter {
     }
     this.call={sequence,decision,uncertain:true};
     try{
-      return await this.sendCallInput(frame,offsetButtonCenter(target.center,frame));
+      const receipt=await this.sendCallInput(frame,offsetButtonCenter(target.center,frame));
+      if(useManualKitaButton&&!singleNorth)requestAutoKita(this);
+      return receipt;
     }catch(error){
       if(error.inputNotSent&&!error.outputOutcomeUnknown&&this.call?.decision===decision)this.call=null;
       throw error;
@@ -556,8 +634,10 @@ export class ClientAdapter {
   async continueCall(frame=this.latest,publicState){
     if(!this.call||this.call.uncertain)throw Error('No confirmed pending call input');
     const {sequence,decision}=this.call;
-    if(sequence.kind==='KITA'&&GAME.sanma&&!decision.singleNorth)return applyKitaDecision(frame,this,{allowKokushiFallback:!!decision.autoKitaFallback});
-    if(decision.singleNorth&&!publicState.actionCompleted&&!singleNorthReady(frame))throw freshObservationRequired('等待确认自动拔北关闭且手中至少有两张北');
+    if(sequence.kind==='KITA'&&GAME.sanma&&!decision.singleNorth&&!decision.manualKitaButton)return applyKitaDecision(frame,this,{allowKokushiFallback:!!decision.autoKitaFallback});
+    const continueRequireSpare=decision.requireSpareNorth===true||this.kokushiRoute?.active===true;
+    if(decision.singleNorth&&!publicState.actionCompleted&&!singleNorthReady(frame,{requireSpare:continueRequireSpare}))
+      throw freshObservationRequired(continueRequireSpare?'等待确认自动拔北关闭且手中至少有两张北':'等待确认自动拔北关闭且拔北按钮就绪');
     const observation=this.callObservation(frame,publicState);
     if(GAME.sanma)observation.kitaCount=frame.kita?.self?.count;
     if(['LIZHI','GANG','ANGANG','BUGANG','KITA'].includes(sequence.kind)){

@@ -14,27 +14,40 @@ import cv2
 import numpy as np
 from native_layout import crop_native, pixel_box, scale_of
 
-_STATIC_REF_PATH = Path(__file__).resolve().parent / 'templates' / 'empty-table-ref.png'
+_STATIC_REF_DIR = Path(__file__).resolve().parent / 'templates'
+_STATIC_REF_PATH = _STATIC_REF_DIR / 'empty-table-ref.png'
+STATIC_REF_PRESETS: dict[str, Path] = {
+    'default': _STATIC_REF_PATH,
+    'grey': _STATIC_REF_DIR / 'empty-table-ref-grey.png',
+    'crane': _STATIC_REF_DIR / 'empty-table-ref-crane.png',
+}
 DIFF_PIXEL_THRESH = 28
 
 _lock = threading.Lock()
+# Monotonic epoch incremented whenever dynamic empty-table refs are cleared or globally replaced.
+_dynamic_ref_epoch = 0
 # Maps image.shape[:2] -> full BGR frame captured when table rivers were verified empty (0 tiles, 0 rejected).
 _dynamic_full_refs: dict[tuple[int, int], np.ndarray] = {}
 # Maps (image.shape[:2], box) -> cropped BGR ROI override for individual seats.
 _dynamic_roi_refs: dict[tuple[tuple[int, int], tuple[int, int, int, int]], np.ndarray] = {}
 
 
-@lru_cache(maxsize=1)
-def load_static_ref() -> np.ndarray | None:
-    if not _STATIC_REF_PATH.exists():
+@lru_cache(maxsize=8)
+def load_static_ref(preset: str = 'default') -> np.ndarray | None:
+    path = STATIC_REF_PRESETS.get(preset)
+    if path is None or not path.exists():
         return None
-    data = np.fromfile(str(_STATIC_REF_PATH), dtype=np.uint8)
+    data = np.fromfile(str(path), dtype=np.uint8)
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
-@lru_cache(maxsize=256)
-def static_empty_roi(image_shape: tuple[int, int], box: tuple[int, int, int, int]) -> np.ndarray | None:
-    ref = load_static_ref()
+@lru_cache(maxsize=512)
+def static_empty_roi(
+    image_shape: tuple[int, int],
+    box: tuple[int, int, int, int],
+    preset: str = 'default',
+) -> np.ndarray | None:
+    ref = load_static_ref(preset)
     if ref is None:
         return None
     h, w = image_shape[:2]
@@ -55,11 +68,55 @@ def static_empty_roi(image_shape: tuple[int, int], box: tuple[int, int, int, int
     return cv2.resize(ref_crop, (tw, th), interpolation=cv2.INTER_AREA)
 
 
-def reset_dynamic_empty_ref() -> None:
+def dynamic_ref_epoch() -> int:
     with _lock:
+        return _dynamic_ref_epoch
+
+
+def has_any_dynamic_empty_ref(image_shape: tuple[int, int] | None = None) -> bool:
+    with _lock:
+        if image_shape is None:
+            return bool(_dynamic_full_refs or _dynamic_roi_refs)
+        shape = image_shape[:2]
+        return shape in _dynamic_full_refs or any(k[0] == shape for k in _dynamic_roi_refs)
+
+
+def reset_dynamic_empty_ref() -> None:
+    global _dynamic_ref_epoch
+    with _lock:
+        had_any = bool(_dynamic_full_refs or _dynamic_roi_refs)
         _dynamic_full_refs.clear()
         _dynamic_roi_refs.clear()
-    _frame_meta_cache.update(id=None, shape=None, sig=None, palette=None, is_default=None)
+        if had_any:
+            _dynamic_ref_epoch += 1
+    _frame_meta_cache.update(
+        id=None, shape=None, sig=None, palette=None, raw_palette=None, preset=None, preset_checked=False,
+    )
+
+
+def clear_dynamic_empty_roi(image_shape: tuple[int, int], box: tuple[int, int, int, int]) -> bool:
+    """Invalidate cached dynamic empty-table references overlapping `box` for `image_shape`."""
+    global _dynamic_ref_epoch
+    shape = image_shape[:2]
+    bx0, by0, bx1, by1 = tuple(box)
+    removed = False
+    with _lock:
+        if shape in _dynamic_full_refs:
+            del _dynamic_full_refs[shape]
+            removed = True
+        for k in [
+            k for k in _dynamic_roi_refs
+            if k[0] == shape
+            and k[1][0] < bx1 and k[1][2] > bx0
+            and k[1][1] < by1 and k[1][3] > by0
+        ]:
+            del _dynamic_roi_refs[k]
+            removed = True
+        if removed:
+            _dynamic_ref_epoch += 1
+    if removed:
+        _frame_meta_cache['palette'] = None
+    return removed
 
 
 def set_dynamic_empty_roi(image_shape: tuple[int, int], box: tuple[int, int, int, int], crop: np.ndarray) -> None:
@@ -67,9 +124,11 @@ def set_dynamic_empty_roi(image_shape: tuple[int, int], box: tuple[int, int, int
         return
     with _lock:
         _dynamic_roi_refs[(image_shape[:2], tuple(box))] = crop.copy()
+    _frame_meta_cache['palette'] = None
 
 
 def set_dynamic_empty_frame(image: np.ndarray) -> None:
+    global _dynamic_ref_epoch
     if image is None or not image.size:
         return
     shape = image.shape[:2]
@@ -78,6 +137,8 @@ def set_dynamic_empty_frame(image: np.ndarray) -> None:
         # Clear stale per-ROI entries for this shape so fresh full-frame crops take effect.
         for k in [k for k in _dynamic_roi_refs if k[0] == shape]:
             del _dynamic_roi_refs[k]
+        _dynamic_ref_epoch += 1
+    _frame_meta_cache['palette'] = None
 
 
 def get_empty_roi(
@@ -87,6 +148,13 @@ def get_empty_roi(
 ) -> np.ndarray | None:
     shape = image.shape[:2]
     box_t = tuple(box)
+    # Strict policy: any built-in default tabletop preset ALWAYS uses its matching clean static
+    # preset reference, never dynamic empty-table captures or per-seat overrides.
+    preset = match_default_tabletop_preset(image)
+    if preset is not None:
+        if has_any_dynamic_empty_ref(shape):
+            reset_dynamic_empty_ref()
+        return static_empty_roi(shape, box_t, preset)
     key = (shape, box_t)
     if override_map is not None and key in override_map:
         return override_map[key]
@@ -143,16 +211,75 @@ def is_divergent_from_ref(crop: np.ndarray, ref_crop: np.ndarray | None) -> bool
     return float(np.mean(diff)) > 16.0 or float(np.mean(diff >= DIFF_PIXEL_THRESH)) > 0.12
 
 
+def _has_localized_blob(
+    mask_u8: np.ndarray,
+    sx: float,
+    sy: float,
+    *,
+    max_blob_area: float = 160.0,
+    max_blob_min_dim: float = 12.0,
+    max_strip_area: float = 450.0,
+    max_strip_min_dim: float = 8.0,
+    open_size: int = 2,
+) -> bool:
+    """Detect any tile-sized or broad localized foreign blob in a normalized non-table mask."""
+    if mask_u8 is None or not mask_u8.size or not np.any(mask_u8):
+        return False
+    work = mask_u8
+    if open_size > 1:
+        kw = max(1, round(open_size * sx))
+        kh = max(1, round(open_size * sy))
+        if kw > 1 or kh > 1:
+            work = cv2.morphologyEx(work, cv2.MORPH_OPEN, np.ones((kh, kw), np.uint8))
+    if not np.any(work):
+        return False
+    area_scale = max(1e-6, sx * sy)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(work)
+    for st in stats[1:]:
+        area_l = float(st[cv2.CC_STAT_AREA]) / area_scale
+        w_l = float(st[cv2.CC_STAT_WIDTH]) / max(1e-6, sx)
+        h_l = float(st[cv2.CC_STAT_HEIGHT]) / max(1e-6, sy)
+        min_dim = min(w_l, h_l)
+        if area_l >= max_blob_area and min_dim >= max_blob_min_dim:
+            return True
+        if area_l >= max_strip_area and min_dim >= max_strip_min_dim:
+            return True
+    return False
+
+
 def is_clean_empty_crop(
     crop: np.ndarray,
     image: np.ndarray,
     *,
     max_non_table_ratio: float = 0.03,
+    max_blob_area: float = 160.0,
+    max_blob_min_dim: float = 12.0,
+    max_strip_area: float = 450.0,
+    max_strip_min_dim: float = 8.0,
+    ignore_dynamic_refs: bool = True,
 ) -> bool:
-    """Reject empty-table candidates contaminated by an animated arm, sleeve, effect, or unread tile."""
+    """Reject empty-table candidates contaminated by an animated arm, sleeve, effect, or unread tile.
+
+    Enforces both a global non-table pixel ratio cap AND a resolution-normalized connected-component
+    cap so a single tile/local occlusion (~2.5% of a river ROI) can never poison dynamic refs.
+    """
     if crop is None or not crop.size or image is None or not image.size:
         return False
-    return float(np.mean(~table_pixel_mask(crop, image))) < max_non_table_ratio
+    non_table = ~table_pixel_mask(crop, image, ignore_dynamic_refs=ignore_dynamic_refs)
+    if float(np.mean(non_table)) >= max_non_table_ratio:
+        return False
+    sx, sy = scale_of(image)
+    if _has_localized_blob(
+        non_table.astype(np.uint8) * 255,
+        sx,
+        sy,
+        max_blob_area=max_blob_area,
+        max_blob_min_dim=max_blob_min_dim,
+        max_strip_area=max_strip_area,
+        max_strip_min_dim=max_strip_min_dim,
+    ):
+        return False
+    return True
 
 
 def maybe_discover_non_default_tabletop(
@@ -161,24 +288,25 @@ def maybe_discover_non_default_tabletop(
 ) -> bool:
     """Detect a non-default tabletop skin on opening frames without polluting occupied seats.
 
-    `empty_seat_boxes` maps each seat whose ArUco decode found 0 tiles and 0 rejected tiles
-    to its reference ROI box. Every candidate crop must pass `is_clean_empty_crop` so an
-    animated hand/arm reaching across an empty river can never poison the empty-table ref.
-    Never mixes static-ref vs dynamic-ref divergence to overwrite an existing clean ref.
+    Strict policy: when the current frame matches the default blue tabletop preset, NEVER write
+    to dynamic empty-table refs; instead clear any stale dynamic refs so static preset refs apply.
     """
     if image is None or not image.size or not empty_seat_boxes:
         return False
     shape = image.shape[:2]
+    if is_default_tabletop(image):
+        if has_any_dynamic_empty_ref(shape):
+            reset_dynamic_empty_ref()
+            return True
+        return False
     clean_crops: dict[tuple[int, int, int, int], np.ndarray] = {}
     divergent_static: list[tuple[int, int, int, int]] = []
     divergent_dynamic: list[tuple[int, int, int, int]] = []
-    has_any_dyn = False
-    with _lock:
-        has_any_dyn = shape in _dynamic_full_refs or any(k[0] == shape for k in _dynamic_roi_refs)
+    has_any_dyn = has_any_dynamic_empty_ref(shape)
     for box in empty_seat_boxes.values():
         box_t = tuple(box)
         crop = crop_native(image, box_t)
-        if not crop.size or not is_clean_empty_crop(crop, image):
+        if not crop.size or not is_clean_empty_crop(crop, image, ignore_dynamic_refs=True):
             continue
         clean_crops[box_t] = crop
         cur_ref = get_empty_roi(image, box_t)
@@ -258,7 +386,15 @@ def _extract_table_palette_lab(samples_bgr: list[np.ndarray], max_colors: int = 
     return np.asarray(palette, dtype=np.float32)
 
 
-_frame_meta_cache: dict = {'id': None, 'shape': None, 'sig': None, 'palette': None, 'is_default': None}
+_frame_meta_cache: dict = {
+    'id': None, 'shape': None, 'sig': None, 'palette': None, 'raw_palette': None,
+    'preset': None, 'preset_checked': False,
+}
+
+
+def _is_masked_black_patch(crop: np.ndarray) -> bool:
+    """Detect synthetic zeroed-out patches (e.g. sanma `exclude_kita` overlapping a sample box)."""
+    return bool(crop is not None and crop.size and float(np.mean(np.max(crop, axis=2) == 0)) > 0.20)
 
 
 def _image_sig(image: np.ndarray) -> bytes:
@@ -272,33 +408,45 @@ def _image_sig(image: np.ndarray) -> bytes:
     ))
 
 
-def sample_table_palette_lab(image: np.ndarray | None) -> np.ndarray | None:
+def sample_table_palette_lab(
+    image: np.ndarray | None,
+    *,
+    ignore_dynamic_refs: bool = False,
+) -> np.ndarray | None:
     """Return representative Lab colors for the current tabletop (supports any table skin)."""
+    cache_key = 'raw_palette' if ignore_dynamic_refs else 'palette'
     img_sig = None
     if image is not None and image.size:
         img_id = id(image)
         img_sig = _image_sig(image)
-        if _frame_meta_cache['id'] == img_id and _frame_meta_cache['shape'] == image.shape and _frame_meta_cache['sig'] == img_sig and _frame_meta_cache['palette'] is not None:
-            return _frame_meta_cache['palette']
+        if (
+            _frame_meta_cache['id'] == img_id
+            and _frame_meta_cache['shape'] == image.shape
+            and _frame_meta_cache['sig'] == img_sig
+            and _frame_meta_cache[cache_key] is not None
+        ):
+            return _frame_meta_cache[cache_key]
     samples: list[np.ndarray] = []
     shape = image.shape[:2] if (image is not None and image.size) else None
     if shape is not None:
-        with _lock:
-            for (c_shape, _), c_crop in _dynamic_roi_refs.items():
-                if c_shape == shape and c_crop.size:
-                    samples.append(c_crop)
-            dyn = _dynamic_full_refs.get(shape)
-        if not samples and dyn is not None:
-            for box in _TABLE_SAMPLE_BOXES:
-                c = crop_native(dyn, box)
-                if c.size:
-                    samples.append(c)
+        if not ignore_dynamic_refs:
+            with _lock:
+                for (c_shape, _), c_crop in _dynamic_roi_refs.items():
+                    if c_shape == shape and c_crop.size:
+                        samples.append(c_crop)
+                dyn = _dynamic_full_refs.get(shape)
+            if not samples and dyn is not None:
+                for box in _TABLE_SAMPLE_BOXES:
+                    c = crop_native(dyn, box)
+                    if c.size and not _is_masked_black_patch(c):
+                        samples.append(c)
         if not samples:
-            # No dynamic empty ref yet: sample safe tabletop patches directly from current frame.
-            for box in _TABLE_SAMPLE_BOXES:
-                c = crop_native(image, box)
-                if c.size:
-                    samples.append(c)
+            # Sample safe tabletop patches directly from current frame; ignore synthetic
+            # masked-out black patches (e.g. sanma exclude_kita) only when other patches are unmasked.
+            raw_samples = [crop_native(image, box) for box in _TABLE_SAMPLE_BOXES]
+            raw_samples = [c for c in raw_samples if c.size]
+            unmasked = [c for c in raw_samples if not _is_masked_black_patch(c)]
+            samples.extend(unmasked if unmasked else raw_samples)
     if not samples:
         ref = load_static_ref()
         if ref is not None:
@@ -310,9 +458,11 @@ def sample_table_palette_lab(image: np.ndarray | None) -> np.ndarray | None:
     if image is not None and image.size:
         img_id = id(image)
         if _frame_meta_cache['id'] != img_id or _frame_meta_cache['shape'] != image.shape or _frame_meta_cache['sig'] != img_sig:
-            _frame_meta_cache.update(id=img_id, shape=image.shape, sig=img_sig, palette=pal, is_default=None)
-        else:
-            _frame_meta_cache['palette'] = pal
+            _frame_meta_cache.update(
+                id=img_id, shape=image.shape, sig=img_sig,
+                palette=None, raw_palette=None, preset=None, preset_checked=False,
+            )
+        _frame_meta_cache[cache_key] = pal
     return pal
 
 
@@ -322,6 +472,7 @@ def table_pixel_mask(
     *,
     table_palette_lab: np.ndarray | None = None,
     lab_tol: float = 24.0,
+    ignore_dynamic_refs: bool = False,
 ) -> np.ndarray:
     """Return boolean mask of pixels matching the current tabletop color palette.
 
@@ -330,7 +481,11 @@ def table_pixel_mask(
     """
     if bgr_pixels is None or not bgr_pixels.size:
         return np.zeros((0, 0), dtype=bool)
-    pal = table_palette_lab if table_palette_lab is not None else sample_table_palette_lab(image)
+    pal = (
+        table_palette_lab
+        if table_palette_lab is not None
+        else sample_table_palette_lab(image, ignore_dynamic_refs=ignore_dynamic_refs)
+    )
     if pal is None or len(pal) == 0:
         # Ultra-safe fallback if neither current frame nor static ref is available.
         f = bgr_pixels.astype(np.float32)
@@ -352,6 +507,8 @@ def table_pixel_mask(
 
 
 def has_dynamic_empty_roi(image: np.ndarray, box: tuple[int, int, int, int]) -> bool:
+    if is_default_tabletop(image):
+        return False
     shape = image.shape[:2]
     box_t = tuple(box)
     with _lock:
@@ -364,26 +521,58 @@ def has_dynamic_empty_roi(image: np.ndarray, box: tuple[int, int, int, int]) -> 
     return False
 
 
-def is_default_tabletop(image: np.ndarray) -> bool:
-    """Return True if the current frame's safe tabletop patches match the static blue reference."""
+def match_default_tabletop_preset(image: np.ndarray) -> str | None:
+    """Return matching built-in static preset name ('default' / 'grey' / 'crane'), or None if non-default."""
     if image is None or not image.size:
-        return True
+        return 'default'
     img_id = id(image)
     img_sig = _image_sig(image)
-    if _frame_meta_cache['id'] == img_id and _frame_meta_cache['shape'] == image.shape and _frame_meta_cache['sig'] == img_sig and _frame_meta_cache['is_default'] is not None:
-        return _frame_meta_cache['is_default']
-    ref = load_static_ref()
-    if ref is None:
-        return False
-    diffs = []
-    for box in _TABLE_SAMPLE_BOXES:
-        c = crop_native(image, box)
-        r = static_empty_roi(image.shape[:2], box)
-        if c.size and r is not None and c.shape == r.shape:
-            diffs.append(float(np.mean(np.max(cv2.absdiff(c, r), axis=2))))
-    res = True if not diffs else (float(np.median(diffs)) <= 22.0)
-    if _frame_meta_cache['id'] != img_id or _frame_meta_cache['shape'] != image.shape or _frame_meta_cache['sig'] != img_sig:
-        _frame_meta_cache.update(id=img_id, shape=image.shape, sig=img_sig, palette=None, is_default=res)
+    if (
+        _frame_meta_cache['id'] == img_id
+        and _frame_meta_cache['shape'] == image.shape
+        and _frame_meta_cache['sig'] == img_sig
+        and _frame_meta_cache['preset_checked']
+    ):
+        return _frame_meta_cache['preset']
+    sample_crops = [(box, crop_native(image, box)) for box in _TABLE_SAMPLE_BOXES]
+    sample_crops = [(box, c) for box, c in sample_crops if c.size]
+    if not sample_crops:
+        matched: str | None = 'default'
     else:
-        _frame_meta_cache['is_default'] = res
-    return res
+        best_med = float('inf')
+        best_name: str | None = None
+        any_ref = False
+        for name in STATIC_REF_PRESETS:
+            if load_static_ref(name) is None:
+                continue
+            any_ref = True
+            unmasked_diffs = []
+            all_diffs = []
+            for box, c in sample_crops:
+                r = static_empty_roi(image.shape[:2], box, name)
+                if r is not None and c.shape == r.shape:
+                    d = float(np.mean(np.max(cv2.absdiff(c, r), axis=2)))
+                    all_diffs.append(d)
+                    if not _is_masked_black_patch(c):
+                        unmasked_diffs.append(d)
+            diffs = unmasked_diffs if unmasked_diffs else all_diffs
+            if diffs:
+                med = float(np.median(diffs))
+                if med < best_med:
+                    best_med = med
+                    best_name = name
+        matched = best_name if (any_ref and best_name is not None and best_med <= 22.0) else None
+    if _frame_meta_cache['id'] != img_id or _frame_meta_cache['shape'] != image.shape or _frame_meta_cache['sig'] != img_sig:
+        _frame_meta_cache.update(
+            id=img_id, shape=image.shape, sig=img_sig,
+            palette=None, raw_palette=None, preset=matched, preset_checked=True,
+        )
+    else:
+        _frame_meta_cache['preset'] = matched
+        _frame_meta_cache['preset_checked'] = True
+    return matched
+
+
+def is_default_tabletop(image: np.ndarray) -> bool:
+    """Return True if the current frame's safe tabletop patches match any built-in default preset."""
+    return match_default_tabletop_preset(image) is not None

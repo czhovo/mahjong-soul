@@ -1,9 +1,16 @@
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import os from 'node:os';
+
+function lowerWindowsPriority(child){
+ if(process.platform!=='win32'||!Number.isInteger(child?.pid)||child.pid<=0)return;
+ try{os.setPriority(child.pid,os.constants.priority.PRIORITY_BELOW_NORMAL);}catch{}
+}
 
 export function engineExchange(executable,input,{signal,args=['--analyze'],onPhaseStart,onPhaseEnd}={}){
  return new Promise((resolve,reject)=>{
   const child=spawn(executable,args,{windowsHide:true,stdio:['pipe','pipe','pipe'],signal});
+  lowerWindowsPriority(child);
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   let buffer='',stdout='',stderr='',first=false,closed=false,cancelled=false;
@@ -47,8 +54,9 @@ export function engineExchange(executable,input,{signal,args=['--analyze'],onPha
  });
 }
 
-function makeAbortError(message='Engine request aborted'){
- return Object.assign(new Error(message),{name:'AbortError'});
+function makeAbortError(message='Engine request aborted',reason=undefined){
+ const text=typeof message==='string'&&message?message:(reason?.message||'Engine request aborted');
+ return Object.assign(new Error(text),{name:'AbortError',...(reason?.code?{code:reason.code}:{}),...(reason!==undefined?{reason}:{})});
 }
 
 // Persistent single-engine JSON Lines client (Stage 1 + Stage 2: cross-turn cache reuse,
@@ -81,6 +89,7 @@ export class PersistentEngineClient {
   if(this.alive)return false;
   this._teardown(true);
   const child=spawn(this.executable,this.args,{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  lowerWindowsPriority(child);
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   this.child=child;
@@ -245,13 +254,21 @@ export class PersistentEngineClient {
    return;
   }
   if(!msg.phase&&typeof msg.response==='string'){
-   const stderr=this.requestStderr;
-   const failure=stderr.split(/\r?\n/).find(l=>/^exception:/.test(l));
+   if(req.requestId&&typeof msg.request_id==='string'&&msg.request_id&&msg.request_id!==req.requestId)return;
    this.activeRequest=null;
    req.cleanup?.();
    req.end?.();
-   if(failure)req.reject(new Error(failure));
-   else req.resolve({output:msg,stderr,callSearch:null});
+   const finalize=()=>{
+    const stderr=this.requestStderr;
+    const failure=stderr.split(/\r?\n/).find(l=>/^exception:/.test(l));
+    if(failure)req.reject(new Error(failure));
+    else req.resolve({output:msg,stderr,callSearch:null});
+   };
+   if(!msg.telemetry&&!this.requestStderr.includes('"decision_telemetry"')){
+    setImmediate(finalize);
+   }else{
+    finalize();
+   }
   }
  }
 
@@ -357,7 +374,7 @@ export class PersistentEngineClient {
     if(typeof doraIndicators==='string'&&doraIndicators)payload.dora_indicators=doraIndicators;
     if(Number.isInteger(remaining))payload.remaining=remaining;
     if(matchContext)payload.match_context=matchContext;
-    if(opponentHandConstraints)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(opponentHandConstraints!==undefined)payload.opponent_hand_constraints=opponentHandConstraints;
     const ack=await this._sendControl(payload,'event_ack');
     this.stats.streamEventsPushed+=events.length;
     return ack;
@@ -388,7 +405,7 @@ export class PersistentEngineClient {
     const payload={schema:1,type:'state_sync',hand_id:handId,seq,requests,ponder,ponder_seconds:ponderSeconds};
     if(Number.isInteger(remaining))payload.remaining=remaining;
     if(matchContext)payload.match_context=matchContext;
-    if(opponentHandConstraints)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(opponentHandConstraints!==undefined)payload.opponent_hand_constraints=opponentHandConstraints;
     const ack=await this._sendControl(payload,'state_sync_ack');
     this.streamHandId=handId;
     this.stats.streamSyncs++;
@@ -438,7 +455,6 @@ export class PersistentEngineClient {
     if((spawnedFresh||this.streamHandId!==handId)&&Array.isArray(prefixRequests)&&prefixRequests.length){
      const syncPayload={schema:1,type:'state_sync',hand_id:handId,seq,requests:prefixRequests,ponder:false};
      if(matchContext)syncPayload.match_context=matchContext;
-     if(opponentHandConstraints)syncPayload.opponent_hand_constraints=opponentHandConstraints;
      await this._sendControl(syncPayload,'state_sync_ack');
      this.streamHandId=handId;
      this.stats.streamSyncs++;
@@ -462,8 +478,12 @@ export class PersistentEngineClient {
       if(this.activeRequest?.reject===reject)this.activeRequest=null;
       cleanup();
       end();
-      this._teardown(true);
-      reject(makeAbortError());
+      if(signal?.reason?.softCancel===true&&this.alive){
+       if(!this.cancelRequest(reqId))this._teardown(true);
+      }else{
+       this._teardown(true);
+      }
+      reject(makeAbortError(signal?.reason?.message,signal?.reason));
      };
      const cleanup=()=>{signal?.removeEventListener?.('abort',onAbort);};
      if(signal){
@@ -471,7 +491,7 @@ export class PersistentEngineClient {
       signal.addEventListener('abort',onAbort,{once:true});
      }
      begin();
-     this.activeRequest={callId:callSearch?.id??null,resolve,reject,begin,end,cleanup};
+     this.activeRequest={callId:callSearch?.id??null,requestId:reqId,resolve,reject,begin,end,cleanup};
      try{this._writeJson(payload);}
      catch(error){
       if(this.activeRequest?.reject===reject)this.activeRequest=null;
@@ -508,8 +528,12 @@ export class PersistentEngineClient {
       if(this.activeRequest?.reject===reject)this.activeRequest=null;
       cleanup();
       end();
-      this._teardown(true);
-      reject(makeAbortError());
+      if(signal?.reason?.softCancel===true&&this.alive){
+       if(!this.cancelRequest(reqId))this._teardown(true);
+      }else{
+       this._teardown(true);
+      }
+      reject(makeAbortError(signal?.reason?.message,signal?.reason));
      };
      const cleanup=()=>{signal?.removeEventListener?.('abort',onAbort);};
      if(signal){
@@ -546,9 +570,11 @@ export class PersistentEngineClient {
    this._failAll(makeAbortError('Engine client force-closed'));
    return;
   }
+  this._failAll(makeAbortError('Engine client closed'));
   await new Promise(resolve=>{
-   const timer=setTimeout(()=>{try{child.kill();}catch{}resolve();},400);
-   child.once('close',()=>{clearTimeout(timer);resolve();});
+   const termTimer=setTimeout(()=>{try{child.kill();}catch{}},200);
+   const killTimer=setTimeout(()=>{try{child.kill('SIGKILL');}catch{}resolve();},600);
+   child.once('close',()=>{clearTimeout(termTimer);clearTimeout(killTimer);resolve();});
    this._teardown(false);
   });
  }

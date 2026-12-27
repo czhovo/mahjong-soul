@@ -30,17 +30,21 @@ try:
     palettes(True)
 except FileNotFoundError:
     pass
-from round_vision import read_round as read_round_base,read_seats,RoundSeatCache
+from round_vision import read_round as read_round_base,read_seats,RoundSeatCache,read_room_mode
 from sanma_vision import adapt_round,adapt_result,exclude_kita,read_physical_seats,profile as sanma_profile,read_kita_region
 sanma=False
 last_sanma_round=None
+room_mode_cache=None
+room_mode_key=None
 seat_cache=RoundSeatCache()
 def reset_seat_state():
-    global last_sanma_round
+    global last_sanma_round,room_mode_cache,room_mode_key
     seat_cache.reset()
     last_sanma_round=None
+    room_mode_cache=None
+    room_mode_key=None
 def read_round(image):
-    global last_sanma_round
+    global last_sanma_round,room_mode_cache,room_mode_key
     state=read_round_base(image,include_seats=False)
     key=(sanma,state['wind'],state['hand_number']['value'],state['counters']['honba'])
     players=3 if sanma else 4
@@ -52,6 +56,16 @@ def read_round(image):
         lambda:(read_physical_seats if sanma else read_seats)(image),
     )
     state['seat_identity']=identity
+    if valid_key and identity.get('verified'):
+        if room_mode_key!=key or not (room_mode_cache and room_mode_cache.get('verified')):
+            detected=read_room_mode(image)
+            if detected.get('verified'):
+                room_mode_cache=detected
+                room_mode_key=key
+            elif room_mode_key is None or room_mode_key[0]!=sanma:
+                room_mode_cache=detected
+        if room_mode_cache is not None:
+            state['room_mode']=room_mode_cache
     if sanma:
         state=adapt_round(None,state)
         if state.get('seat_identity',{}).get('verified'):last_sanma_round=state
@@ -313,12 +327,16 @@ for line in sys.stdin:
         native_coded_image=coded_image if image is native_image else (exclude_kita(native_image,round_state) if sanma else native_image)
         retry_own_meld_faces(coded,native_coded_image,scale)
         if request.get('auto_meld_count'):
-            inferred=read_own_melds(coded['meld_faces'],coded['meld_rejected'],None,image)
-            if inferred['complete']:
+            for _ in range(2):
+                inferred=read_own_melds(coded['meld_faces'],coded['meld_rejected'],None,image)
+                if not inferred['complete']:
+                    break
                 detected_count=len(inferred['groups'])
-                if detected_count!=count:
-                    count=detected_count
-                    coded=recognize_frame(coded_image,None,hand_right=150+(14-3*count)*67.5+35,retry_river_scales=True,river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos,force_river_decode=force_river_decode)
+                if detected_count==count:
+                    break
+                count=detected_count
+                coded=recognize_frame(coded_image,None,hand_right=150+(14-3*count)*67.5+35,retry_river_scales=True,river_tracker=river_tracker,river_identity=river_identity,public_tail=public_tail,remaining=remaining_wall,players=3 if sanma else 4,force_hand_rescan=force_hand_rescan,self_kita_count=self_kita_count,exclude_position=empty_pos,force_river_decode=force_river_decode)
+                retry_own_meld_faces(coded,native_coded_image,scale)
         refine_native_regions(coded,native_coded_image,scale,skip_own_melds=True,same_pixels=(image is native_image))
         river_tracker.accept_refined(coded.get('rivers',{}),coded_image,(river_identity,))
         coded_at=perf_counter()

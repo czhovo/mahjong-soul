@@ -14,6 +14,9 @@ from empty_table_ref import (
     static_empty_roi as _empty_table_roi,
     get_empty_roi as _resolve_empty_roi,
     has_dynamic_empty_roi as _has_dynamic_empty_roi,
+    has_any_dynamic_empty_ref as _has_any_dynamic_empty_ref,
+    dynamic_ref_epoch as _dynamic_ref_epoch,
+    reset_dynamic_empty_ref as _reset_dynamic_empty_ref,
     is_default_tabletop as _is_default_tabletop,
     table_pixel_mask as _table_pixel_mask,
     non_table_mask as _non_table_mask,
@@ -24,7 +27,7 @@ from empty_table_ref import (
 )
 from recognize_coded_frame import (
     decode_rivers,marker_matches_face,order_river,faces_match_polygons,
-    RIVERS,RIVER_ROWS,_project_tile_quad,_ERASE_CANONICAL,
+    recover_river_gaps,RIVERS,RIVER_ROWS,_project_tile_quad,_ERASE_CANONICAL,
 )
 
 def face_row(center,position):
@@ -52,10 +55,12 @@ def _row_interior_mask(image_shape,position,row):
  return np.abs(projection-row)<.27
 
 def _has_valid_empty_ref(image,box,override_map=None):
+ if _is_default_tabletop(image):
+  return True
  shape_key=(image.shape[:2],tuple(box))
  if override_map is not None and shape_key in override_map:
   return True
- return _has_dynamic_empty_roi(image,box) or _is_default_tabletop(image)
+ return _has_dynamic_empty_roi(image,box)
 
 def visible_last_row(image,position,minimum,*,override_map=None):
  sx,sy=scale_of(image)
@@ -151,21 +156,50 @@ def _river_tail_unchanged(image,position,old,start,row,prefix_mask_img,band,*,ov
  contours,_=cv2.findContours(non_table,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
  return not any(cv2.contourArea(c)>=comp_thresh for c in contours)
 
+def _prefer_retry_entry(base,retried):
+ if retried is None:return False
+ if retried.get('complete') and not base.get('complete'):return True
+ if base.get('complete'):return False
+ base_rej=len(base.get('rejected') or ())
+ ret_rej=len(retried.get('rejected') or ())
+ base_n=len(base.get('tiles') or ())
+ ret_n=len(retried.get('tiles') or ())
+ if ret_n>base_n and ret_rej<=base_rej:return True
+ if ret_n==base_n and ret_rej<base_rej:return True
+ if ret_n==base_n and ret_rej==base_rej and base.get('layout_gap') and not retried.get('layout_gap'):return True
+ return False
+
 class RiverTail:
  def __init__(self,position):
-  self.position=position;self.empty_ref_override={};self.reset()
+  self.position=position;self.empty_ref_override={};self.empty_ref_epoch=_dynamic_ref_epoch();self.reset()
  def reset(self):
   self.identity=None;self.previous=None;self.closed_cache=None
   self.tail_vacated=False;self.shrink_streak=0
-  self.empty_ref_override.clear()
+  self.empty_ref_override.clear();self.empty_ref_epoch=_dynamic_ref_epoch()
+ def _sync_empty_ref_override(self,image):
+  if _is_default_tabletop(image):
+   self.empty_ref_override.clear()
+   if _has_any_dynamic_empty_ref(image.shape[:2]):
+    _reset_dynamic_empty_ref()
+   self.empty_ref_epoch=_dynamic_ref_epoch()
+   return
+  epoch=_dynamic_ref_epoch()
+  if epoch!=self.empty_ref_epoch:
+   self.empty_ref_override.clear()
+   self.empty_ref_epoch=epoch
  def _maybe_refresh_empty_ref(self,image,entry,*,force=False):
-  # Skin-change & round-dealer-badge tolerance: on a clean 0-tile river (no rejected tiles),
-  # refresh this seat's empty-table ROIs when globally divergent OR on a new round (so a rotated
-  # red East dealer badge at the edge of row 0 never causes false diffs against last round's ref).
-  if entry.get('tiles') or entry.get('rejected'):return
+  # Strict policy: only non-default tabletop skins may capture dynamic empty-table refs.
+  # On the default blue tabletop preset, always rely on the clean static preset reference.
+  if _is_default_tabletop(image):
+   self.empty_ref_override.clear()
+   if _has_any_dynamic_empty_ref(image.shape[:2]):
+    _reset_dynamic_empty_ref()
+   self.empty_ref_epoch=_dynamic_ref_epoch()
+   return
+  if entry.get('tiles') or entry.get('rejected') or not entry.get('complete'):return
   full_box=RIVERS[self.position]
   full_c=crop_native(image,full_box)
-  if not full_c.size or not is_clean_empty_crop(full_c,image):return
+  if not full_c.size or not is_clean_empty_crop(full_c,image,ignore_dynamic_refs=True):return
   boxes=list(RIVER_ROWS[self.position])
   band0=boxes[0]
   crop0=crop_native(image,band0)
@@ -183,10 +217,19 @@ class RiverTail:
      set_dynamic_empty_roi(shape_key,b,c)
   self.empty_ref_override[(shape_key,full_box)]=full_c.copy()
   set_dynamic_empty_roi(shape_key,full_box,full_c)
+  self.empty_ref_epoch=_dynamic_ref_epoch()
  def read(self,image,identity,retry_scales=True,now=None,force_decode=False):
+  self._sync_empty_ref_override(image)
   valid=identity is not None and identity[0] is not None
   if self.previous is None or (valid and identity!=self.identity):
+   if valid and identity!=self.identity:
+    self.empty_ref_override.clear()
    result=decode_rivers(image,False,[self.position])
+   if retry_scales and not result[self.position]['complete']:
+    retried=decode_rivers(image,True,[self.position]).get(self.position)
+    if _prefer_retry_entry(result[self.position],retried):
+     result[self.position]=retried
+   self._sync_empty_ref_override(image)
    for entry in result.values():
     entry['recognition_mode']='full';entry['full_check_reason']='initial-river-history'
     entry['defer_unread_to_next_frame']=False;entry['fast_path_reused']=False
@@ -254,12 +297,19 @@ class RiverTail:
   mask_list=list(masks)
   if start>0:
    mask_list.append(closed_row_clip(self.position,start))
+  epoch_before=_dynamic_ref_epoch()
   result=decode_rivers(
    image,False,[self.position],
    {self.position:(start,row) if start!=row else row},
    mask_polygons_by_seat={self.position:mask_list},
    erase_polygons_by_seat={self.position:erase_masks},
   )
+  self._sync_empty_ref_override(image)
+  if _dynamic_ref_epoch()!=epoch_before and not result[self.position]['tiles'] and result[self.position]['complete']:
+   # Dynamic empty-table ref just self-healed during decode_rivers: stale `row` from
+   # the poisoned ref must not trigger a false `phantom_outer_row` conflict.
+   row=visible_last_row(image,self.position,last,override_map=self.empty_ref_override)
+   start=row if row<=last else last
   entry=result[self.position]
   entry['fast_path_reused']=False
   tail=[t for t in entry['tiles'] if start<=t['row']<=row and not any(marker_matches_face(t,p) for p in polygons)]
@@ -276,9 +326,13 @@ class RiverTail:
   if start<row and not probe_next:entry['old_row_conflict_reason']='new row appeared before previous row was fully confirmed'
   entry['rejected']=[t for t in entry.get('rejected',[]) if start<=face_row(t['center'],self.position)<=row]
   order_river(entry,self.position)
+  if entry.get('layout_gap') and recover_river_gaps(image,self.position,entry):
+   entry['face_count']=len(entry.get('face_polygons',[]))
+   tail_valid=faces_match_polygons(entry['tiles'],entry.get('face_polygons',[]))
   missing_multiple=len(entry['tiles'])<len(old['tiles'])-1
   entry['prefix_missing']=missing_multiple or not preserves_closed_prefix(old,entry)
   phantom_outer_row=bool(entry.get('old_row_conflict_reason')) and not any(t['row']==row for t in tail)
+  entry['phantom_outer_row']=phantom_outer_row
   entry['complete']=not entry['prefix_missing'] and not entry['rejected'] and tail_valid and not entry.get('layout_gap') and not phantom_outer_row
   if len(entry['tiles'])<len(old['tiles']) or (
    old['tiles'] and len(entry['tiles'])>=len(old['tiles']) and entry['tiles'][len(old['tiles'])-1]['tile']!=old['tiles'][-1]['tile']
@@ -306,13 +360,13 @@ class RiverTail:
    missing=not preserves_closed_prefix(self.previous[self.position],entry)
    was_missing=entry.get('prefix_missing',False)
    entry['prefix_missing']=missing
-   if missing:entry['complete']=False
+   if missing or entry.get('phantom_outer_row'):entry['complete']=False
    elif was_missing:
-    entry['complete']=not entry.get('layout_gap') and not entry.get('rejected') and active_faces_match(entry)
+    entry['complete']=not entry.get('layout_gap') and not entry.get('rejected') and not entry.get('phantom_outer_row') and active_faces_match(entry)
   if self.previous is not None and self.identity==identity and len(entry.get('tiles',[]))<len(self.previous[self.position]['tiles']):
    self.tail_vacated=True
    return
-  if entry.get('complete') and not entry.get('prefix_missing') and identity is not None and identity[0] is not None:
+  if entry.get('complete') and not entry.get('prefix_missing') and not entry.get('phantom_outer_row') and identity is not None and identity[0] is not None:
    self.previous={self.position:deepcopy(entry)};self.identity=identity
    self.tail_vacated=False;self.shrink_streak=0
 
@@ -322,7 +376,16 @@ def active_faces_match(entry):
  return faces_match_polygons(entry['tiles'][n:],entry.get('face_polygons',[])[f:])
 
 def preserves_closed_prefix(old,entry):
- for t in old.get('tiles',[])[:-1]:
+ old_tiles=old.get('tiles',[])
+ if not old_tiles:return True
+ # Normally old[:-1] is immutable while old[-1] may be called away (CHI/PENG/GANG).
+ # Once a higher-row discard appears (row > old[-1]['row']), the previous row was
+ # already filled and old[-1] (e.g. column 5 of row 0 during a row-1 riichi) MUST
+ # remain in place instead of being dropped or overwritten by the row-1 tile.
+ last_old_row=old_tiles[-1].get('row',0)
+ has_higher_row=any(t.get('row',0)>last_old_row for t in entry.get('tiles',[]))
+ required=old_tiles if has_higher_row else old_tiles[:-1]
+ for t in required:
   if not any(t['tile']==q['tile'] and np.linalg.norm(np.asarray(t['center'])-q['center'])<6 for q in entry.get('tiles',[])):
    return False
  return True
@@ -340,8 +403,20 @@ class IncrementalRivers:
   # On initial/new round full read, decode all target rivers together so non-default
   # tabletop skins are discovered across >=2 empty seats before completeness checks.
   if positions is None and all(self.states[p].previous is None or (valid and identity!=self.states[p].identity) for p in targets):
+   for p in targets:
+    self.states[p]._sync_empty_ref_override(image)
+    if valid and identity!=self.states[p].identity:
+     self.states[p].empty_ref_override.clear()
    result=decode_rivers(image,False,targets)
+   if retry_scales:
+    incomplete=[p for p,entry in result.items() if not entry['complete']]
+    if incomplete:
+     retried=decode_rivers(image,True,incomplete)
+     for p in incomplete:
+      if _prefer_retry_entry(result[p],retried.get(p)):
+       result[p]=retried[p]
    for p,entry in result.items():
+    self.states[p]._sync_empty_ref_override(image)
     entry['recognition_mode']='full';entry['full_check_reason']='initial-river-history'
     entry['defer_unread_to_next_frame']=False;entry['fast_path_reused']=False
     if valid and entry['complete']:

@@ -1,12 +1,24 @@
-"""Retain name-identified result pages, replacing the old pre-HU capture."""
+"""Retain name-identified result pages as text records without saving PNG images."""
 from pathlib import Path
-import cv2
 from win_yaku import read_yaku
 from result_page_vision import read_result_page
 from player_nickname import Nickname
 from frame_layout import calibrate
 from screenshot_names import screenshot_time,result_filename
 ROOT=Path(__file__).resolve().parent
+WIN_RECORDS_FILE='win-settlement-records.txt'
+MATCH_RECORDS_FILE='match-result-records.txt'
+
+
+def _record_line(filename):
+ return filename[:-4] if filename.endswith('.png') else filename
+
+
+def _append_record(path,line):
+ path.parent.mkdir(parents=True,exist_ok=True)
+ with path.open('a',encoding='utf-8') as f:
+  f.write(line+'\n')
+
 
 class ResultPageArchive:
  def __init__(self,root=ROOT,players=4):
@@ -21,10 +33,12 @@ class ResultPageArchive:
    self.nickname.table_checked=False;self.nickname.candidates.clear()
   self.active=None;self.match_finalized=False;self.missing=0
  def restore_match(self,page,captured_at):
-  path=Path(page.get('screenshot',''))
-  if page.get('kind')!='match-result' or not path.is_file() or path.parent.resolve()!=(self.root/'saved-match-results').resolve():return
-  self.active=('match-result',path)
-  prefix=path.name.split('_终局_',1)[0]
+  raw=page.get('record') or page.get('screenshot') or ''
+  if page.get('kind')!='match-result' or not raw:return
+  name=_record_line(Path(str(raw)).name)
+  if '_终局_' not in name:return
+  self.active=('match-result',name)
+  prefix=name.split('_终局_',1)[0]
   self.stamp=prefix.split('_[',1)[0]
   self.last_match_seen=captured_at
   self.match_finalized=bool(page.get('archiveFinalized'))
@@ -39,16 +53,14 @@ class ResultPageArchive:
    page={'kind':'match-result','complete':False,'rank':None,'points':None,'ptChange':None}
   account=self.nickname.text if self.nickname is not None else None
   if account:page={**page,'account':account}
-  directory=self.root/'saved-match-results';directory.mkdir(parents=True,exist_ok=True)
   self.stamp=screenshot_time(captured_at)
-  path=directory/result_filename(self.stamp,page,account=account)
-  ok,data=cv2.imencode('.png',native)
-  if not ok:raise ValueError('Final match screenshot encoding failed')
-  temporary=path.with_suffix('.png.tmp');temporary.write_bytes(data.tobytes());temporary.replace(path)
-  self.active=('match-result',path)
+  line=_record_line(result_filename(self.stamp,page,account=account))
+  log_path=self.root/MATCH_RECORDS_FILE
+  _append_record(log_path,line)
+  self.active=('match-result',line)
   self.match_finalized=True
-  self.final_page={**page,'screenshot':str(path),'archiveFinalized':True}
-  return str(path)
+  self.final_page={**page,'screenshot':line,'record':line,'recordFile':str(log_path),'archiveFinalized':True}
+  return line
  def flush_win(self):
   if self.pending_win is None:return None
   frame,page,stamp=self.pending_win
@@ -57,13 +69,11 @@ class ResultPageArchive:
    page={**page,'yakuSuffix':read_yaku(image,page)}
   account=self.nickname.text if self.nickname is not None else None
   if account:page={**page,'account':account}
-  directory=self.root/'saved-win-settlements';directory.mkdir(parents=True,exist_ok=True)
-  path=directory/result_filename(screenshot_time(stamp),page,account=account)
-  ok,data=cv2.imencode('.png',frame)
-  if not ok:raise ValueError('Win screenshot encoding failed')
-  temporary=path.with_suffix('.png.tmp');temporary.write_bytes(data.tobytes());temporary.replace(path)
+  line=_record_line(result_filename(screenshot_time(stamp),page,account=account))
+  log_path=self.root/WIN_RECORDS_FILE
+  _append_record(log_path,line)
   self.pending_win=None
-  return str(path)
+  return line
 
  def observe(self,native,observation,captured_at,*,confirm=None):
   image,_=calibrate(native)
@@ -83,6 +93,10 @@ class ResultPageArchive:
    saved=self.flush_win()
    if saved:result['additional_screenshots']=[saved]
    return result
+  if page['kind']=='other-win-settlement':
+   saved=self.flush_win()
+   if saved:return {**page,'additional_screenshots':[saved]}
+   return page
   if page['kind']=='own-win-settlement' and not self.match_finalized:
    # Keep the last observed pixels even when the recognized fields are unchanged.
    self.pending_win=(native.copy(),page,captured_at)

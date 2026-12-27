@@ -90,8 +90,24 @@ export function createInitialLiveState() {
     lastSettlement: null,
     lastOwnWin: null,
     latestTurnDiscards: {},
+    callWaitClues: [],
+    fakePauseNotice: null,
+    beliefActive: false,
+    opponentBeliefs: [],
     lastMatchResult: null,
     recentEvents: [],
+    runtime: {
+      lastEventAt: null,
+      lastDecisionMs: null,
+      avgDecisionMs: null,
+      decisionMsSamples: 0,
+      lastRecognitionMs: null,
+      lastOperationMs: null,
+      lastTotalMs: null,
+      lastNodes: null,
+      activeBudget: null,
+      frozenImage: false,
+    },
     stats: {
       decisions: 0,
       hands: 0,
@@ -101,6 +117,15 @@ export function createInitialLiveState() {
   };
 }
 
+function parseMsText(str) {
+  const s = String(str ?? '').trim();
+  const msM = /^(\d+(?:\.\d+)?)\s*毫秒$/.exec(s);
+  if (msM) return Math.round(Number(msM[1]));
+  const secM = /^(\d+(?:\.\d+)?)\s*秒$/.exec(s);
+  if (secM) return Math.round(Number(secM[1]) * 1000);
+  return null;
+}
+
 export class ResidentLogParser {
   constructor() {
     this.state = createInitialLiveState();
@@ -108,6 +133,8 @@ export class ResidentLogParser {
     this.reducedEngineName = null;
     this._cumOffFallback = 0;
     this._decisionStepSeq = 0;
+    this._decisionMsSum = 0;
+    this._dirty = false;
   }
 
   reset() {
@@ -116,6 +143,14 @@ export class ResidentLogParser {
     this.reducedEngineName = null;
     this._cumOffFallback = 0;
     this._decisionStepSeq = 0;
+    this._decisionMsSum = 0;
+    this._dirty = true;
+  }
+
+  consumeDirty() {
+    const was = this._dirty;
+    this._dirty = false;
+    return was;
   }
 
   getState() {
@@ -133,6 +168,7 @@ export class ResidentLogParser {
       if (Array.isArray(payload.actionOffers)) {
         s.actionOffers = payload.actionOffers;
         s.buttons = payload.actionOffers.map(o => o.label);
+        this._dirty = true;
       }
       return true;
     }
@@ -150,12 +186,17 @@ export class ResidentLogParser {
         delta: Number.isFinite(payload.delta) ? payload.delta : null,
         roundLabel: payload.roundLabel ?? (s.round ? `${s.round.wind}${s.round.hand}局` : null),
       };
+      s.runtime.lastEventAt = at;
+      this._dirty = true;
       return true;
     }
 
     if (payload.type === 'thinking_start') {
       s.phase = 'in_game';
       s.phaseLabel = '思考推演中';
+      s.runtime.lastEventAt = at;
+      s.runtime.frozenImage = false;
+      this._dirty = true;
       s.thinking = {
         active: true,
         at,
@@ -229,6 +270,8 @@ export class ResidentLogParser {
         dora: th.dora?.length ? th.dora : prevDora,
         at,
       };
+      s.beliefActive = Boolean(th.beliefActive);
+      s.opponentBeliefs = Array.isArray(th.opponentBeliefs) ? th.opponentBeliefs : [];
       if (s.analysis.dora?.length && s.round && !s.round.dora?.length) {
         s.round.dora = [...s.analysis.dora];
       }
@@ -247,16 +290,22 @@ export class ResidentLogParser {
         offDelta: th.offDelta,
         pWin: th.pWin,
         pRon: th.pRon,
+        foldProb: th.foldProbability ?? null,
         shanten: th.shanten,
         policy: th.policy,
         topGap: th.topGap,
         firstOpenReason: th.firstOpenReasons?.[0]?.label ?? null,
         isRiichi: kind === 'LIZHI',
         isCall: kind === 'CHI' || kind === 'PENG' || kind === 'GANG' || kind === 'ANGANG' || kind === 'BUGANG',
-        isDefense: th.policy === 'defense',
+        isDefense: th.policy === 'defense' || (th.foldProbability != null && th.foldProbability > 50),
         source: 'rich',
         logBound: false,
       };
+      s.runtime.lastEventAt = at;
+      s.runtime.frozenImage = false;
+      if (Number.isSafeInteger(th.search?.nodes)) s.runtime.lastNodes = th.search.nodes;
+      if (th.search?.budgetId) s.runtime.activeBudget = th.search.budgetId;
+      this._dirty = true;
 
       // Merge into earliest unbound log-only step so out-of-order stdout/stderr chunks never duplicate steps
       const unboundLogIdx = s.decisionHistory.findIndex(item => item.source === 'log');
@@ -308,7 +357,11 @@ export class ResidentLogParser {
     }
 
     const category = classifyLogLine(text, stream);
-    this._applyText(text, time, category, stream);
+    const changed = this._applyText(text, time, category, stream);
+    if (changed !== false) {
+      this.state.runtime.lastEventAt = time;
+      this._dirty = true;
+    }
 
     return {
       time,
@@ -426,6 +479,9 @@ export class ResidentLogParser {
       s.phase = 'post_match';
       s.phaseLabel = '终局结算';
       s.statusText = text;
+      s.beliefActive = false;
+      s.opponentBeliefs = [];
+      if (s.analysis) s.analysis.opponentBeliefs = [];
       return;
     }
     if (text.includes('听风执牌已停止')) {
@@ -435,6 +491,9 @@ export class ResidentLogParser {
       s.buttons = [];
       s.actionOffers = [];
       s.thinking = {active: false, at: time, offerTile: null, drawnTile: null, monologue: null};
+      s.beliefActive = false;
+      s.opponentBeliefs = [];
+      if (s.analysis) s.analysis.opponentBeliefs = [];
       return;
     }
 
@@ -463,6 +522,11 @@ export class ResidentLogParser {
       s.analysis = null;
       s.decisionHistory = [];
       s.latestTurnDiscards = {};
+      s.callWaitClues = [];
+      s.fakePauseNotice = null;
+      s.beliefActive = false;
+      s.opponentBeliefs = [];
+      s.runtime.frozenImage = false;
       this._cumOffFallback = 0;
       this._decisionStepSeq = 0;
       s.statusText = `${s.round.label}（自风${s.round.selfWind}）`;
@@ -536,6 +600,7 @@ export class ResidentLogParser {
         s.lastDraw = {tile, score: drawMatch[2] ?? null, at: time, pending: true};
         if (s.remaining !== null && s.remaining > 0) s.remaining = Math.max(0, s.remaining - 1);
       }
+      s.runtime.frozenImage = false;
       s.phase = 'in_game';
       s.phaseLabel = '对局中';
       this._pushEvent(time, text, 'draw');
@@ -556,6 +621,7 @@ export class ResidentLogParser {
     if (text.startsWith('决策 ')) {
       s.phase = 'in_game';
       s.phaseLabel = '对局中';
+      s.runtime.frozenImage = false;
       s.stats.decisions++;
       s.buttons = [];
       const body = text.slice(3);
@@ -584,7 +650,7 @@ export class ResidentLogParser {
           ronProb = seg.slice('放铳率：'.length).trim();
         } else if (seg.startsWith('役满机会：')) {
           yakuman = seg.slice('役满机会：'.length).trim();
-        } else if (seg.includes('路线无和牌率估计')) {
+        } else if (seg === '防守路线' || seg === '流局满贯路线' || seg.includes('路线无和牌率估计')) {
           policyNote = seg;
         }
       }
@@ -719,16 +785,86 @@ export class ResidentLogParser {
 
     // Operation sent timing line: "操作已发送；识别 120毫秒 / 决策 2100毫秒（搜索完成 12345，3/3，2/2） / 操作 45毫秒 / 总计 2265毫秒"
     if (text.startsWith('操作已发送；')) {
+      s.runtime.frozenImage = false;
       const m = /识别\s+([^/]+?)\s*\/\s*决策\s+([^（/]+?)(（[^）]*）)?\s*\/\s*操作\s+([^/]+?)\s*\/\s*总计\s+(.+)$/.exec(text);
-      if (m && s.decision) {
-        s.decision.timing = {
-          recognition: m[1].trim(),
-          decision: m[2].trim(),
-          searchSummary: m[3] ? m[3].slice(1, -1).trim() : null,
-          operation: m[4].trim(),
-          total: m[5].trim(),
-        };
+      if (m) {
+        const recStr = m[1].trim();
+        const decStr = m[2].trim();
+        const searchSum = m[3] ? m[3].slice(1, -1).trim() : null;
+        const opStr = m[4].trim();
+        const totStr = m[5].trim();
+        if (s.decision) {
+          s.decision.timing = {
+            recognition: recStr,
+            decision: decStr,
+            searchSummary: searchSum,
+            operation: opStr,
+            total: totStr,
+          };
+        }
+        const recMs = parseMsText(recStr);
+        const decMs = parseMsText(decStr);
+        const opMs = parseMsText(opStr);
+        const totMs = parseMsText(totStr);
+        if (recMs !== null) s.runtime.lastRecognitionMs = recMs;
+        if (opMs !== null) s.runtime.lastOperationMs = opMs;
+        if (totMs !== null) s.runtime.lastTotalMs = totMs;
+        if (decMs !== null) {
+          s.runtime.lastDecisionMs = decMs;
+          this._decisionMsSum += decMs;
+          s.runtime.decisionMsSamples++;
+          s.runtime.avgDecisionMs = Math.round(this._decisionMsSum / s.runtime.decisionMsSamples);
+        }
+        const nodesM = /^(?:搜索完成|时间用尽|内存用尽|其他)\s+(\d+)\b/.exec(searchSum ?? '');
+        if (nodesM) s.runtime.lastNodes = Number(nodesM[1]);
       }
+      return;
+    }
+
+    // Call-wait / --naku inference notices (v18)
+    if (text.startsWith('假停顿：')) {
+      s.fakePauseNotice = {time, text};
+      this._pushEvent(time, text, 'opponent');
+      return;
+    }
+    if (/^(?:停顿推断|推断锁定|推断收窄|推断撤销)：/.test(text)) {
+      const isRevoked = text.startsWith('推断撤销：');
+      const isLocked = text.startsWith('推断锁定：');
+      const isNarrowed = text.startsWith('推断收窄：');
+      const clueTileM = /(?:≥2|吃)(赤五[万筒条]|[一二三四五六七八九][万筒条]|[东南西北白发中])/.exec(text);
+      const tile = clueTileM ? chineseTileToCode(clueTileM[1]) : null;
+      const clueKind = text.includes('吃') ? 'chi_shape' : 'pair_hold';
+      const normBase = t => String(t ?? '').replace(/^([WBT])0$/, '$15');
+      if (isRevoked) {
+        if (tile) {
+          const exactHit = s.callWaitClues.some(c => c.tile === tile && c.kind === clueKind);
+          s.callWaitClues = s.callWaitClues.filter(c => !(
+            c.kind === clueKind && (exactHit ? c.tile === tile : normBase(c.tile) === normBase(tile))
+          ));
+        }
+      } else {
+        const clue = {
+          time,
+          tile,
+          kind: clueKind,
+          status: isLocked ? 'locked' : isNarrowed ? 'narrowed' : 'inferred',
+          text,
+        };
+        const next = tile
+          ? s.callWaitClues.filter(c => !(c.tile === tile && c.kind === clueKind))
+          : [...s.callWaitClues];
+        next.unshift(clue);
+        s.callWaitClues = next.slice(0, 6);
+      }
+      this._pushEvent(time, text, 'opponent');
+      return;
+    }
+
+    // Frozen game image recovery notice
+    if (text.includes('游戏画面连续60秒无变化')) {
+      s.runtime.frozenImage = true;
+      s.statusText = text;
+      this._pushEvent(time, text, 'recovery');
       return;
     }
 
@@ -788,11 +924,17 @@ export class ResidentLogParser {
     // Hand settlement: "本局结算：自己 29000（+4000） / 下家 ..."
     if (text.startsWith('本局结算：')) {
       s.lastSettlement = {time, text};
+      s.runtime.frozenImage = false;
       s.buttons = [];
       s.actionOffers = [];
       s.thinking = {active: false, at: time, offerTile: null, drawnTile: null, monologue: null};
       s.waits = [];
-      if (s.analysis) s.analysis.waits = [];
+      s.beliefActive = false;
+      s.opponentBeliefs = [];
+      if (s.analysis) {
+        s.analysis.waits = [];
+        s.analysis.opponentBeliefs = [];
+      }
       // Detect own win from positive settlement delta (excluding small noten/tenpai draw payouts <= 3000 with multiple negatives? Actually >= 1000 and not exhaustive tenpai split)
       const selfDeltaM = /自己\s+(-?\d+)（([+-]\d+)）/.exec(text);
       if (selfDeltaM) {
@@ -835,6 +977,7 @@ export class ResidentLogParser {
       const oppMatch = /^([东南西北])家\s+(打出|立直|暗杠|明杠|加杠|拔北)(?:\s+([^\s（(]+))?/.exec(text);
       if (oppMatch) {
         const [, w, act, rawTile] = oppMatch;
+        s.runtime.frozenImage = false;
         if (w !== s.round?.selfWind && s.remaining !== null && s.remaining > 0) {
           s.remaining = Math.max(0, s.remaining - 1);
         }
@@ -854,8 +997,10 @@ export class ResidentLogParser {
         }
       }
     }
-    if (['opponent', 'win', 'recovery'].includes(category) || stream === 'stderr') {
+    if (['opponent', 'win', 'recovery', 'error'].includes(category) || stream === 'stderr') {
       this._pushEvent(time, text, category);
+      return true;
     }
+    return false;
   }
 }

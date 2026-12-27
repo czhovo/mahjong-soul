@@ -11,7 +11,11 @@ import cv2
 import numpy as np
 from coded_tiles import decode_fast,decode_consensus,color_check
 from tile_back_model import sample_tile_back,tile_back_mask,is_unrevealed_dora_slot
-from empty_table_ref import get_empty_roi,non_table_mask,maybe_discover_non_default_tabletop,has_dynamic_empty_roi,is_default_tabletop,table_pixel_mask
+from empty_table_ref import (
+    get_empty_roi,non_table_mask,maybe_discover_non_default_tabletop,
+    has_dynamic_empty_roi,is_default_tabletop,table_pixel_mask,
+    is_clean_empty_crop,clear_dynamic_empty_roi,set_dynamic_empty_roi,
+)
 from native_layout import scale_of,pixel_box,crop_native,pixel_points,layout_points
 
 RIVERS={'self':(538,412,1040,575),'opposite':(550,130,810,250),
@@ -269,7 +273,10 @@ def _find_unexplained_foreground(image,box,mask,accepted,rejected,scale,*,min_fa
         lx,ly=layout_points([nx+px,ny+py],image)
         w,h=nw/sx,nh/sy
         if min(w,h)<14 or w<min_w:continue
-        if public_meld_position is not None and (w>500 or h>150):continue
+        if public_meld_position is not None:
+            max_w=760 if public_meld_position=='opposite' else 500
+            max_h=380 if public_meld_position in ('left','right') else 160
+            if w>max_w or h>max_h:continue
         ubox=[float(lx),float(ly),float(w),float(h)]
         if public_meld_position is not None and not public_meld_outline_candidate(ubox,public_meld_position,accepted+rejected):
             continue
@@ -295,14 +302,20 @@ def _resolve_table_diff_faces(image,box,mask,accepted,rejected,scale,*,min_face_
             break
         recovered_any=False
         for (x,y,w,h),_ in unknown:
-            if w>500 or h>350:continue
-            ax,ay,bx,by=pixel_box(image,(x-8,y-8,x+w+8,y+h+8))
+            if w>760 or h>380:continue
+            # Neighbor 3D tile erasure (+18 downward + dilation) can trim the top/side of an adjacent
+            # undecoded tile; expand the rescue crop generously within the region bounds so the full
+            # ArUco marker stays intact while deduplicating against already-accepted tiles.
+            sx0=max(box[0]-8,x-20);sy0=max(box[1]-8,y-32)
+            sx1=min(box[2]+8,x+w+20);sy1=min(box[3]+8,y+h+20)
+            ax,ay,bx,by=pixel_box(image,(sx0,sy0,sx1,sy1))
             sample=image[ay:by,ax:bx]
             if not sample.size:continue
             for hit in decode_consensus(sample,color_image=image,offset=(ax,ay),scale=scale):
                 native_corners=np.asarray(hit['corners'],dtype=np.float32)+np.float32([ax,ay])
                 corners=layout_points(native_corners,image);center=corners.mean(axis=0)
-                if not (x-8<=center[0]<=x+w+8 and y-8<=center[1]<=y+h+8):continue
+                if not (sx0<=center[0]<=sx1 and sy0<=center[1]<=sy1):continue
+                if not (box[0]<=center[0]<=box[2] and box[1]<=center[1]<=box[3]):continue
                 if any(np.linalg.norm(np.asarray(t['center'])-center)<6 for t in accepted):continue
                 check=hit.get('color') or color_check(image,native_corners,hit['tile'])
                 if check['verified']:
@@ -407,7 +420,7 @@ def read_rivers(image,retry_scales=True,tracker=None,identity=None,exclude_posit
     positions=[p for p in RIVERS if p!=exclude_position] if exclude_position else None
     return decode_rivers(image,retry_scales,positions=positions)
 
-def finalize_river_entry(image,seat,box,entry,retry_scales=True,mask_polygons=None,erase_polygons=None):
+def finalize_river_entry(image,seat,box,entry,retry_scales=True,mask_polygons=None,erase_polygons=None,start_row=0):
     h_pitch=38 if seat=='opposite' else None
     v_pitch=28 if seat in ('left','right') else None
     has_oversized=any(_is_oversized_face_box(b,h_pitch,v_pitch) for b in entry.get('face_boxes',[]))
@@ -444,7 +457,10 @@ def finalize_river_entry(image,seat,box,entry,retry_scales=True,mask_polygons=No
     entry['face_boxes']=[b for b,p in kept];entry['face_polygons']=[p for b,p in kept]
     entry['face_count']=len(kept)
     entry['complete']=not entry['rejected'] and faces_match_polygons(entry['tiles'],entry['face_polygons'])
-    order_river(entry,seat)
+    order_river(entry,seat,start_row=start_row)
+    if entry.get('layout_gap') and recover_river_gaps(image,seat,entry,start_row=start_row):
+        entry['face_count']=len(entry.get('face_polygons',[]))
+        entry['complete']=not entry['rejected'] and not entry.get('layout_gap') and faces_match_polygons(entry['tiles'],entry.get('face_polygons',[]))
     return entry
 
 def decode_rivers(image,retry_scales=True,positions=None,active_rows=None,mask_polygons_by_seat=None,erase_polygons_by_seat=None):
@@ -480,13 +496,47 @@ def decode_rivers(image,retry_scales=True,positions=None,active_rows=None,mask_p
                     use_table_diff=True)
             refreshed.append(entry)
         entries=refreshed
+    # Self-heal polluted dynamic empty-table refs on non-default tabletops:
+    # if an empty river (0 tiles, 0 rejected) still fails completeness against a dynamic ref
+    # while the current frame's river crop itself is verified clean tabletop cloth, invalidate
+    # the poisoned dynamic ref, replace it with the clean crop, and re-run completeness once.
+    healed_entries=[]
     for seat,entry in zip(selected,entries):
+        if (
+            not entry['complete']
+            and not entry['tiles']
+            and not entry['rejected']
+            and has_dynamic_empty_roi(image,selected[seat])
+        ):
+            cur_crop=crop_native(image,selected[seat])
+            if cur_crop.size and is_clean_empty_crop(cur_crop,image,ignore_dynamic_refs=True):
+                full_box=RIVERS[seat]
+                clear_dynamic_empty_roi(image.shape[:2],full_box)
+                if not is_default_tabletop(image):
+                    full_crop=crop_native(image,full_box)
+                    if full_crop.size and is_clean_empty_crop(full_crop,image,ignore_dynamic_refs=True):
+                        set_dynamic_empty_roi(image.shape[:2],full_box,full_crop)
+                    else:
+                        set_dynamic_empty_roi(image.shape[:2],selected[seat],cur_crop)
+                entry=region(image,selected[seat],check_faces=True,
+                    horizontal_face_pitch=38 if seat=='opposite' else None,
+                    vertical_face_pitch=28 if seat in ('left','right') else None,
+                    opening_kernel=3,retry_scales=retry_scales,
+                    mask_polygons=(mask_polygons_by_seat or {}).get(seat),
+                    erase_polygons=(erase_polygons_by_seat or {}).get(seat),
+                    use_table_diff=True)
+        healed_entries.append(entry)
+    entries=healed_entries
+    for seat,entry in zip(selected,entries):
+        seat_active=(active_rows or {}).get(seat)
+        seat_start_row=(seat_active[0] if isinstance(seat_active,tuple) else seat_active) if seat_active is not None else 0
         result[seat]=finalize_river_entry(image,seat,selected[seat],entry,retry_scales=retry_scales,
             mask_polygons=(mask_polygons_by_seat or {}).get(seat),
-            erase_polygons=(erase_polygons_by_seat or {}).get(seat))
+            erase_polygons=(erase_polygons_by_seat or {}).get(seat),
+            start_row=seat_start_row)
     return result
 
-def order_river(entry,seat):
+def order_river(entry,seat,*,start_row=0):
     for t in entry['tiles']:
         x,y=t['center']
         edge=np.asarray(t['corners'][1])-np.asarray(t['corners'][0])
@@ -525,11 +575,117 @@ def order_river(entry,seat):
 
     entry['layout_gap']=False
     for row in {r for r,_,_ in physical}:
-        first=min((v for v in physical if v[0]==row),key=lambda v:v[1])
+        if row<0 or row>2:continue
+        row_items=sorted((v for v in physical if v[0]==row),key=lambda v:v[1])
+        first=row_items[0]
         start,pitch=((568-4*row,44) if seat=='self' else (-(781-3*row),38)
                      if seat=='opposite' else (247,27) if seat=='left' else (-391,29))
         if first[1]-start>pitch*1.4:entry['layout_gap']=True
+        for a,b in zip(row_items,row_items[1:]):
+            sideways=bool((a[2] and a[2][0].get('sideways')) or (b[2] and b[2][0].get('sideways')))
+            if b[1]-a[1]>pitch*(1.85 if sideways else 1.60):
+                entry['layout_gap']=True
+    # Physical Mahjong river invariant: row `r + 1` cannot contain a discard while an
+    # earlier visible row `prev_r` (`start_row <= prev_r < max_row`) has fewer than 6 tiles
+    # (e.g. a riichi animation transiently occluding column 5 of row 0 when row 1 begins).
+    tile_row_counts={}
+    for t in entry['tiles']:
+        tr=t.get('row')
+        if tr in (0,1,2):
+            tile_row_counts[tr]=tile_row_counts.get(tr,0)+1
+    valid_rows=[r for r in (0,1,2) if counts.get(r,0)>0 or tile_row_counts.get(r,0)>0]
+    if valid_rows:
+        max_row=max(valid_rows)
+        if max_row>=1:
+            for prev_r in range(max(0,start_row),max_row):
+                if counts.get(prev_r,0)<6 or tile_row_counts.get(prev_r,0)<6:
+                    entry['layout_gap']=True
     if entry['layout_gap']:entry['complete']=False
+
+def _river_gap_centers(entry,seat,*,start_row=0):
+    """Estimate layout (x,y) centers of missing tiles at row starts, intra-row holes, or truncated lower rows."""
+    tiles=entry.get('tiles',[])
+    if not tiles:return []
+    by_row={}
+    for t in tiles:
+        row=t.get('row')
+        if row in (0,1,2):
+            by_row.setdefault(row,[]).append(t)
+    max_row=max(by_row) if by_row else 0
+    centers=[]
+    for row,rts in by_row.items():
+        start,pitch=((568-4*row,44) if seat=='self' else (-(781-3*row),38)
+                     if seat=='opposite' else (247,27) if seat=='left' else (-391,29))
+        ordered=sorted(rts,key=lambda t:(t['center'][0] if seat=='self' else -t['center'][0] if seat=='opposite' else t['center'][1] if seat=='left' else -t['center'][1]))
+        axis_val=lambda t:(t['center'][0] if seat=='self' else -t['center'][0] if seat=='opposite' else t['center'][1] if seat=='left' else -t['center'][1])
+        first=ordered[0]
+        f_ord=axis_val(first)
+        if f_ord-start>pitch*1.4:
+            missing=min(2,max(1,round((f_ord-start)/pitch)))
+            for k in range(1,missing+1):
+                est=f_ord-k*pitch
+                cx,cy=float(first['center'][0]),float(first['center'][1])
+                if seat=='self':cx=est
+                elif seat=='opposite':cx=-est
+                elif seat=='left':cy=est
+                else:cy=-est
+                centers.append((cx,cy))
+        for a,b in zip(ordered,ordered[1:]):
+            gap=axis_val(b)-axis_val(a)
+            thresh=pitch*(1.85 if (a.get('sideways') or b.get('sideways')) else 1.60)
+            if gap>thresh:
+                missing=min(2,max(1,round(gap/pitch)-1))
+                ax,ay=float(a['center'][0]),float(a['center'][1])
+                bx,by=float(b['center'][0]),float(b['center'][1])
+                for k in range(1,missing+1):
+                    frac=k/(missing+1)
+                    centers.append((ax+(bx-ax)*frac,ay+(by-ay)*frac))
+        if row>=start_row and row<max_row and len(ordered)<6:
+            last=ordered[-1]
+            l_ord=axis_val(last)
+            missing_tail=min(2,6-len(ordered))
+            for k in range(1,missing_tail+1):
+                est=l_ord+k*pitch
+                cx,cy=float(last['center'][0]),float(last['center'][1])
+                if seat=='self':cx=est
+                elif seat=='opposite':cx=-est
+                elif seat=='left':cy=est
+                else:cy=-est
+                centers.append((cx,cy))
+    return centers
+
+def recover_river_gaps(image,seat,entry,*,start_row=0):
+    """Run targeted local decode_consensus on detected river layout gaps to rescue single-threshold misses."""
+    centers=_river_gap_centers(entry,seat,start_row=start_row)
+    if not centers:return False
+    scale=scale_of(image)
+    recovered=False
+    accepted=entry['tiles']
+    polygons=entry.setdefault('face_polygons',[])
+    boxes=entry.setdefault('face_boxes',[])
+    for gx,gy in centers:
+        ax,ay,bx,by=pixel_box(image,(gx-38,gy-32,gx+38,gy+32))
+        sample=image[ay:by,ax:bx]
+        if not sample.size:continue
+        for hit in decode_consensus(sample,color_image=image,offset=(ax,ay),scale=scale):
+            native_corners=np.asarray(hit['corners'],dtype=np.float32)+np.float32([ax,ay])
+            corners=layout_points(native_corners,image);center=corners.mean(axis=0)
+            if abs(float(center[0])-gx)>34 or abs(float(center[1])-gy)>28:continue
+            if any(np.linalg.norm(np.asarray(t['center'])-center)<6 for t in accepted):continue
+            check=hit.get('color') or color_check(image,native_corners,hit['tile'])
+            if not check['verified']:continue
+            tile={**hit,'corners':corners.tolist(),'center':center.tolist(),'color':check,'decode_source':'river-gap-rescue'}
+            accepted.append(tile)
+            if entry.get('rejected'):
+                entry['rejected']=[r for r in entry['rejected'] if np.linalg.norm(np.asarray(r['center'])-center)>=6]
+            poly=_project_tile_quad(tile,_FACE_CANONICAL)
+            if poly is None:poly=np.asarray(tile['corners'],dtype=np.float32)
+            polygons.append(poly.tolist())
+            boxes.append(list(cv2.boundingRect(np.float32(poly))))
+            recovered=True
+    if recovered:
+        order_river(entry,seat)
+    return recovered
 
 def read_dora(image):
     dora=region(image,(12,60,222,123),check_faces=True)
@@ -574,8 +730,22 @@ def detect_hand_boxes(image,hand_right=1150):
             if not len(ys) or not 65*sy<=int(ys.max()-ys.min()+1)<=135*sy:
                 ambiguous=True;continue
             origin=layout_points([x+px+a,y+py+int(ys.min())],image)
-            boxes.append([*origin.tolist(),(b-a)/sx,int(ys.max()-ys.min()+1)/sy])
+            lx,ly=float(origin[0]),float(origin[1])
+            bw,bh=(b-a)/sx,int(ys.max()-ys.min()+1)/sy
+            # Exclude tall/high white UI glyphs above the hand row (e.g. countdown timer "5 +20"
+            # sitting at y~635, h~132) so they never masquerade as a concealed hand tile and clip melds.
+            if ly<655.0 or bh>122.0 or (ly+bh)<768.0:
+                ambiguous=True;continue
+            boxes.append([lx,ly,bw,bh])
     boxes.sort(key=lambda b:b[0])
+    while len(boxes)>=2:
+        med_y=float(np.median([b[1] for b in boxes[:-1]]))
+        med_h=float(np.median([b[3] for b in boxes[:-1]]))
+        last=boxes[-1];prev=boxes[-2]
+        if last[0]-(prev[0]+prev[2])>220.0 and (abs(last[1]-med_y)>22.0 or abs(last[3]-med_h)>20.0):
+            boxes.pop();ambiguous=True
+            continue
+        break
     return boxes,ambiguous
 
 def _verify_hand_geometry(tiles):
@@ -677,7 +847,9 @@ def _has_new_white_component(image,box,confirmed_polygons,*,min_area=180,min_wid
         if cv2.contourArea(contour)<min_area*sx*sy:continue
         nx,ny,nw,nh=cv2.boundingRect(contour)
         w,h=nw/sx,nh/sy
-        if not (min_width<=w<=500 and 18<=h<=135):continue
+        max_w=760 if position=='opposite' else 500
+        max_h=380 if position in ('left','right') else 160
+        if not (min_width<=w<=max_w and 18<=h<=max_h):continue
         lx,ly=layout_points([nx+px,ny+py],image)
         if position is not None and not public_meld_outline_candidate([lx,ly,w,h],position,existing_tiles):continue
         return True
@@ -741,16 +913,17 @@ class PublicTileTail:
         prev=self.bands.get(seat) if self.identity is not None else None
         if prev is not None:
             prev_entry,prev_groups=prev
-            confirmed_polys=prev_entry.get('face_polygons',[])
-            min_w=opts.get('min_face_width',20)
-            has_new=_has_new_white_component(
-                image,box,confirmed_polys,
-                min_area=180,min_width=min_w,
-                opening_kernel=opts.get('opening_kernel',3),
-                position=seat,existing_tiles=prev_entry.get('tiles',()),
-            )
-            if not has_new:
-                return deepcopy(prev_entry)
+            if prev_entry.get('complete'):
+                confirmed_polys=prev_entry.get('face_polygons',[])
+                min_w=opts.get('min_face_width',20)
+                has_new=_has_new_white_component(
+                    image,box,confirmed_polys,
+                    min_area=180,min_width=min_w,
+                    opening_kernel=opts.get('opening_kernel',3),
+                    position=seat,existing_tiles=prev_entry.get('tiles',()),
+                )
+                if not has_new:
+                    return deepcopy(prev_entry)
             # Full re-decode of this single small meld band (~1-2ms) whenever any change/shift
             # is detected; never splice prev_entry['tiles'] + delta['tiles'], which can duplicate
             # a shifted PENG tile into a phantom 4th BUGANG/GANG tile and poison the cache.
@@ -787,24 +960,39 @@ class PublicTileTail:
                             self.incomplete_bands[seat]=(inc_entry,inc_boxes,age+1)
                             return deepcopy(inc_entry)
             entry=region(image,box,**opts)
-        if self.identity is not None and self.identified and entry['complete']:
-            self.incomplete_bands.pop(seat,None)
-            from meld_vision import read_public_melds,normalized
-            grouped=read_public_melds(image,entry,seat)
-            remaining=grouped['groups'][:] if grouped['complete'] else []
-            for g in (prev[1] if prev is not None else ()):
-                def continues(m):
-                    if m['fromRelative']!=g['fromRelative']:return False
-                    if m['kind']==g['kind']:return sorted(m['tiles'])==sorted(g['tiles']) and m['calledIndex']==g['calledIndex']
-                    return g['kind']=='PENG' and m['kind'] in ('GANG','BUGANG') and all(normalized(v)==normalized(g['tiles'][0]) for v in m['tiles'])
-                match=next((i for i,m in enumerate(remaining) if continues(m)),None)
-                if match is None:return entry
-                remaining.pop(match)
-            if grouped['complete'] and not any(g.get('estimated') for g in grouped['groups']):
-                self.bands[seat]=(deepcopy(entry),deepcopy(grouped['groups']))
-        elif self.identity is not None and self.identified and not entry['complete'] and prev is None:
-            inc_boxes=sorted(entry.get('face_boxes',[]),key=lambda b:(round(b[0]),round(b[1])))
-            self.incomplete_bands[seat]=(deepcopy(entry),inc_boxes,0)
+        if self.identity is not None and self.identified:
+            updated_band=False
+            if entry['complete'] or (not entry.get('rejected') and entry.get('tiles')):
+                from meld_vision import read_public_melds,normalized
+                grouped=read_public_melds(image,entry,seat)
+                prev_groups=prev[1] if prev is not None else ()
+                remaining=grouped['groups'][:] if grouped['complete'] else []
+                continues_prev=True
+                for g in prev_groups:
+                    def continues(m):
+                        if m['fromRelative']!=g['fromRelative']:return False
+                        if m['kind']==g['kind']:return sorted(m['tiles'])==sorted(g['tiles']) and m['calledIndex']==g['calledIndex']
+                        return g['kind']=='PENG' and m['kind'] in ('GANG','BUGANG') and all(normalized(v)==normalized(g['tiles'][0]) for v in m['tiles'])
+                    match=next((i for i,m in enumerate(remaining) if continues(m)),None)
+                    if match is None:
+                        continues_prev=False
+                        break
+                    remaining.pop(match)
+                if entry['complete']:
+                    self.incomplete_bands.pop(seat,None)
+                    if not continues_prev:return entry
+                    if grouped['complete'] and not any(g.get('estimated') for g in grouped['groups']):
+                        self.bands[seat]=(deepcopy(entry),deepcopy(grouped['groups']))
+                        updated_band=True
+                elif continues_prev and grouped['complete'] and not any(g.get('estimated') for g in grouped['groups']) and len(grouped['groups'])>len(prev_groups):
+                    # Never stay trapped on an older smaller-count cached band when a new real meld
+                    # appears alongside background diff blobs (e.g. shortened opponent hand stand).
+                    self.incomplete_bands.pop(seat,None)
+                    self.bands[seat]=(deepcopy(entry),deepcopy(grouped['groups']))
+                    updated_band=True
+            if not entry['complete'] and not updated_band and prev is None:
+                inc_boxes=sorted(entry.get('face_boxes',[]),key=lambda b:(round(b[0]),round(b[1])))
+                self.incomplete_bands[seat]=(deepcopy(entry),inc_boxes,0)
         return entry
 
     def read_bottom(self,image,hand_right=1150,*,expected_hand=None,selection_only=False,remaining=None,self_river_len=None,players=4,force_hand_rescan=False,self_kita_count=None):
@@ -813,13 +1001,14 @@ class PublicTileTail:
         # 1. Own melds (right side of bottom strip, grows right-to-left)
         meld_left=max(150,int(boxes[-1][0]+boxes[-1][2])+2) if boxes else 150
         meld_box=(min(meld_left,1310),635,1320,800)
-        meld_faces=None;meld_rejected=[];own_meld_count=None
+        meld_faces=None;meld_rejected=[];own_meld_count=None;used_meld_cache=False
         if self.identity is not None and not selection_only and not force_hand_rescan and self.own_meld_state is not None:
             prev_faces,prev_polys,prev_count=self.own_meld_state
             has_new_meld=_has_new_white_component(image,meld_box,prev_polys,min_area=180,min_width=20,opening_kernel=3)
             if not has_new_meld:
                 meld_faces=deepcopy(prev_faces)
                 own_meld_count=prev_count
+                used_meld_cache=True
         if meld_faces is None:
             mres=region(image,meld_box,check_faces=False)
             meld_faces=[t for t in mres['tiles'] if not hand_size_marker(t)]
@@ -886,12 +1075,26 @@ class PublicTileTail:
                     hand_tiles.append(recovered)
                     hand_rejected=[r for r in hand_rejected if not (x<=r['center'][0]<x+w and y<=r['center'][1]<y+h)]
             hand_tiles.sort(key=lambda t:t['center'][0])
-            # Also collect any small meld faces that overlapped into hand_right if own melds weren't cached.
-            if self.own_meld_state is None:
+            # Also collect any small meld faces that overlapped into hand_right whenever own melds were rescanned.
+            if not used_meld_cache:
+                added_meld=False
                 for t in hres['tiles']:
                     if not hand_size_marker(t) and not any(np.linalg.norm(np.asarray(t['center'])-m['center'])<6 for m in meld_faces):
                         meld_faces.append(t)
-                meld_faces.sort(key=lambda t:t['center'][0])
+                        added_meld=True
+                if added_meld:
+                    meld_faces.sort(key=lambda t:t['center'][0])
+                    from meld_vision import read_own_melds
+                    grouped=read_own_melds(meld_faces,meld_rejected,None,image)
+                    if grouped['complete'] and not any(g.get('estimated') for g in grouped['groups']):
+                        own_meld_count=len(grouped['groups'])
+                        if self.identity is not None and self.identified:
+                            polys=[t['corners'] for t in meld_faces]
+                            for g in grouped['groups']:
+                                if g['kind']=='ANGANG':
+                                    for c in g.get('centers',[]):
+                                        polys.append([[c[0]-22,c[1]-30],[c[0]+22,c[1]-30],[c[0]+22,c[1]+30],[c[0]-22,c[1]+30]])
+                            self.own_meld_state=(deepcopy(meld_faces),polys,own_meld_count)
 
         hand={'tiles':hand_tiles,'rejected':hand_rejected,'recognition_mode':hand_mode}
         hand.update(hand_outlines(image,hand['tiles'],hand_right,precomputed=(boxes,ambiguous)))

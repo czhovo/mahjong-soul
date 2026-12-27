@@ -184,7 +184,7 @@ ClientMouseMessage(hwnd, message, x, y, buttons := 0) {
     reply := Buffer(A_PtrSize, 0)
     ; Deliver the client-coordinate move to the window procedure before the
     ; following button event. A reply still is not proof of an in-game effect.
-    if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", message, "UPtr", buttons, "Ptr", position, "UInt", 3, "UInt", 750, "Ptr", reply, "Ptr")
+    if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", message, "UPtr", buttons, "Ptr", position, "UInt", 3, "UInt", 2000, "Ptr", reply, "Ptr")
         throw Error("background_message_failed:" A_LastError)
 }
 
@@ -198,7 +198,7 @@ ClientMouseButton(hwnd, x, y, down) {
     ; Deliver WM_LBUTTONDOWN / WM_LBUTTONUP with a bounded timeout (SMTO_BLOCK | SMTO_ABORTIFHUNG = 3)
     ; so a momentary Unity frame stall never hangs the driver indefinitely while remaining
     ; 100% compatible with the virtual-pointer hook and background non-activating clicks.
-    if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", message, "UPtr", buttons, "Ptr", position, "UInt", 3, "UInt", 750, "Ptr", reply, "Ptr")
+    if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", message, "UPtr", buttons, "Ptr", position, "UInt", 3, "UInt", 2000, "Ptr", reply, "Ptr")
         throw Error("background_message_failed:" A_LastError)
 }
 
@@ -210,7 +210,7 @@ SilentWindowActivate(hwnd, active) {
     ; without stealing OS foreground focus, raising Z-order, or moving the physical cursor.
     if active {
         reply := Buffer(A_PtrSize, 0)
-        if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", 0x0006, "UPtr", 1, "Ptr", 0, "UInt", 3, "UInt", 750, "Ptr", reply, "Ptr")
+        if !DllCall("user32\SendMessageTimeoutW", "Ptr", hwnd, "UInt", 0x0006, "UPtr", 1, "Ptr", 0, "UInt", 3, "UInt", 2000, "Ptr", reply, "Ptr")
             throw Error("background_activate_failed:" A_LastError)
     } else {
         ; Use SendNotifyMessageW (NOT PostMessageW): cross-thread SendNotifyMessageW returns

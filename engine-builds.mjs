@@ -1,3 +1,4 @@
+import {existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
@@ -9,6 +10,12 @@ const engineKey=GAME.sanma?'tingyuan':'tingfeng';
 const release=GAME.sanma?VERSIONS.tingyuan:VERSIONS.tingfeng;
 const profiles=['5p5','3p5','2p2'];
 function executableFor(profile){
+ if(process.platform!=='win32'){
+  const nativeRel=GAME.sanma?`./sanma/engines/tingyuan-${release}-${profile}`:
+   `./engines/${release}-${profile}/bot`;
+  const nativePath=fileURLToPath(new URL(nativeRel,import.meta.url));
+  if(existsSync(nativePath))return nativePath;
+ }
  const relative=GAME.sanma?`./sanma/engines/tingyuan-${release}-${profile}.exe`:
   `./engines/${release}-${profile}/bot.exe`;
  return fileURLToPath(new URL(relative,import.meta.url));

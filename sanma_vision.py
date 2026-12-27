@@ -22,8 +22,8 @@ def profile():
 def read_physical_seats(image):
     # Unlike yonma, a missing player's compass slot is blank. Identify the
     # occupied slots first, then count East/South/West around those slots.
-    boxes={'self':(570,380,615,411),'right':(750,380,795,411),
-           'opposite':(750,253,795,287),'left':(570,253,615,287)}
+    boxes={'self':(574,384,611,408),'right':(754,384,791,408),
+           'opposite':(754,258,791,283),'left':(575,258,611,283)}
     red={};glyph={}
     for p,(x0,y0,x1,y1) in boxes.items():
         hsv=cv2.cvtColor(crop_native(image,(x0,y0,x1,y1)),cv2.COLOR_BGR2HSV)
@@ -44,7 +44,7 @@ def adapt_round(image, state):
     identity=read_physical_seats(image) if image is not None else state.get('seat_identity',{})
     seats=identity.get('seats',{})
     if not identity.get('verified') or set(seats)!=set(physical) or set(seats.values())!={0,1,2,3} or seats.get('self')==3:
-        state['seat_identity']={'verified':False,'counts':identity.get('counts',{})}
+        state['seat_identity']={'verified':False,'counts':identity.get('counts',{}),'glyph_counts':identity.get('glyph_counts',{})}
         state['physical_positions']={}
         state.pop('physical_seats',None)
         state.pop('empty_position',None)
@@ -86,16 +86,20 @@ def adapt_result(image, result, round_state=None, native_image=None, scale=(1,1)
     if 'hand' in result:
         result['kita'] = {}
         for p in POSITIONS:
-            box = profile().get('kita_boxes', {}).get(mapping.get(p))
+            phys = mapping.get(p)
+            box = profile().get('kita_boxes', {}).get(phys)
             if not box:
                 result['kita'][p] = {'count': None, 'reason': '拔北区域尚未标定'}
                 continue
             if p == 'self' and precomputed_self_kita is not None:
                 result['kita'][p] = precomputed_self_kita
             elif public_tail is not None:
-                result['kita'][p] = public_tail.kita(image, p, box, lambda img, b: read_kita_region(img, b, native_image, scale))
+                result['kita'][p] = public_tail.kita(
+                    image, p, box,
+                    lambda img, b, _phys=phys: read_kita_region(img, b, native_image, scale, physical_position=_phys),
+                )
             else:
-                result['kita'][p] = read_kita_region(image,box,native_image,scale)
+                result['kita'][p] = read_kita_region(image, box, native_image, scale, physical_position=phys)
         if any(t['tile'].startswith('W') and t['tile'] not in ('W1', 'W9') for t in result['hand']['tiles']):
             result['hand']['complete'] = False
     # Convert physical called-tile direction to the engine's three-seat id.
@@ -140,26 +144,17 @@ def exclude_kita(image, round_state, scale=(1,1)):
     return masked
 
 
-def read_kita_region(image, box, native_image=None, scale=(1,1)):
-    """Read original pixels directly; keep unreadable north unknown."""
+def read_kita_region(image, box, native_image=None, scale=(1,1), *, physical_position=None):
+    """Count coded Z4 markers directly; invalid/rejected markers remain unknown."""
     from recognize_coded_frame import region
-    def read(pixels, bounds):
-        found=region(pixels,bounds,check_faces=True,use_table_diff=True)
-        tiles=found['tiles']
-        good=found['complete'] and not found.get('rejected') and len(tiles)<=4 and all(t['tile']=='Z4' for t in tiles)
-        from tile_back_model import sample_tile_back,tile_back_mask
-        x0,y0,x1,y1=bounds
-        crop=crop_native(pixels,(x0,y0,x1,y1))
-        back_model=sample_tile_back(pixels)
-        base=tile_back_mask(crop,back_model).astype(np.uint8)
-        _,_,stats,_=cv2.connectedComponentsWithStats(base)
-        sx,sy=scale_of(pixels)
-        bases=[s for s in stats[1:] if s[4]>=20*sx*sy and s[2]>=10*sx]
-        # A decoded/rejected face is never evidence of an empty extraction area.
-        if not tiles:
-            good=not bases and not found.get('rejected') and not found.get('face_count',0)
-        return {'count':len(tiles) if good else None,'tiles':tiles,
-                'face_count':found.get('face_count'), 'rejected':found.get('rejected',[])}
-    result=read(image,box)
-    result['recognition_source']='native_resolution'
-    return result
+    found=region(image,box,check_faces=False,use_table_diff=False,use_consensus=True)
+    tiles=found['tiles']
+    rejected=found.get('rejected',[])
+    good=not rejected and len(tiles)<=4 and all(t['tile']=='Z4' for t in tiles)
+    return {
+        'count':len(tiles) if good else None,
+        'tiles':tiles,
+        'face_count':len(tiles) if good else None,
+        'rejected':rejected,
+        'recognition_source':'native_resolution',
+    }

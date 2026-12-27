@@ -7,8 +7,48 @@ import numpy as np
 from vision import load
 from score_vision import normalized,mask as gold
 from settlement_vision import templates as white_templates,white,normalize
+from start_vision import mode_label
 
 ROOT=Path(__file__).parent
+_ROOM_MODES={
+    'w_sirendong':{'label':'四人东','players':4,'scheduled_winds':1},
+    'w_sirennan':{'label':'四人南','players':4,'scheduled_winds':2},
+    'w_sanrendong':{'label':'三人东','players':3,'scheduled_winds':1},
+    'w_sanrennan':{'label':'三人南','players':3,'scheduled_winds':2},
+}
+
+@lru_cache(maxsize=1)
+def _room_mode_templates():
+    out={}
+    for name in _ROOM_MODES:
+        ref=mode_label(name)
+        if ref is None:continue
+        out[name]=[cv2.resize(ref,None,fx=sc*1.5,fy=sc*1.5,interpolation=cv2.INTER_AREA) for sc in (.25,.26,.27,.28,.29)]
+    return out
+
+def read_room_mode(image):
+    """Read top-left table room banner (四人东/四人南/三人东/三人南) in resolution-independent ROI."""
+    tpls=_room_mode_templates()
+    if not tpls:return {'verified':False}
+    raw=crop_native(image,(15,160,235,212))
+    if not raw.size:return {'verified':False}
+    crop=cv2.resize(raw,(330,78),interpolation=cv2.INTER_AREA)
+    hsv=cv2.cvtColor(crop,cv2.COLOR_BGR2HSV)
+    ink=((hsv[:,:,0]>=10)&(hsv[:,:,0]<=38)&(hsv[:,:,1]>=60)&(hsv[:,:,2]>=110)).astype(np.uint8)*255
+    if float(ink.mean())<.008:return {'verified':False}
+    scores=[]
+    for name,scaled in tpls.items():
+        best=max((float(cv2.minMaxLoc(cv2.matchTemplate(ink,t,cv2.TM_CCOEFF_NORMED))[1]) for t in scaled),default=-1.0)
+        scores.append((best,name))
+    scores.sort(reverse=True)
+    if len(scores)<2:return {'verified':False}
+    best_score,best_name=scores[0]
+    margin=best_score-scores[1][0]
+    if best_score>=.72 and margin>=.05:
+        meta=_ROOM_MODES[best_name]
+        return {'verified':True,'code':best_name,'label':meta['label'],'players':meta['players'],
+                'scheduled_winds':meta['scheduled_winds'],'score':round(best_score,4),'margin':round(margin,4)}
+    return {'verified':False,'score':round(best_score,4),'margin':round(margin,4)}
 
 def public_counters(image):
     sx,sy=scale_of(image);area_scale=sx*sy
@@ -25,8 +65,8 @@ def public_counters(image):
     return values
 
 def read_seats(image):
-    boxes={'self':(570,380,615,411),'right':(750,380,795,411),
-           'opposite':(750,253,795,287),'left':(570,253,615,287)}
+    boxes={'self':(574,384,611,408),'right':(754,384,791,408),
+           'opposite':(754,258,791,283),'left':(575,258,611,283)}
     counts={}
     for position,(x0,y0,x1,y1) in boxes.items():
         hsv=cv2.cvtColor(crop_native(image,(x0,y0,x1,y1)),cv2.COLOR_BGR2HSV)
@@ -73,26 +113,30 @@ def round_templates():
     # Actual rendered counter glyph, recorded from a visually verified 55.
     # Tested independently against the earlier 59 frame; never infer a value
     # from expected game progression when its pixels are ambiguous.
-    fives=[cv2.imread(str(ROOT/'templates/digits'/name),cv2.IMREAD_GRAYSCALE) for name in ['visible-wall-digit-5.png','visible-wall-digit-5b.png']]
+    def _opt_gray(rel):
+        p=ROOT/rel
+        return cv2.imread(str(p),cv2.IMREAD_GRAYSCALE) if p.is_file() else None
+    fives=[_opt_gray(f'templates/digits/{name}') for name in ['visible-wall-digit-5.png','visible-wall-digit-5b.png']]
     variants={'5':[normalized(five) for five in fives if five is not None]}
-    six=cv2.imread(str(ROOT/'templates/digits/visible-wall-digit-6.png'),cv2.IMREAD_GRAYSCALE)
+    six=_opt_gray('templates/digits/visible-wall-digit-6.png')
     if six is not None:variants['6']=[normalized(six)]
     for name in ('visible-wall-digit-6-0.png','visible-wall-digit-6-1.png'):
-        sample=cv2.imread(str(ROOT/'templates/digits'/name),cv2.IMREAD_GRAYSCALE)
+        sample=_opt_gray(f'templates/digits/{name}')
         if sample is not None:variants.setdefault('6',[]).append(normalized(sample))
-    eight=cv2.imread(str(ROOT/'templates/digits/visible-wall-digit-8.png'),cv2.IMREAD_GRAYSCALE)
+    eight=_opt_gray('templates/digits/visible-wall-digit-8.png')
     if eight is not None:variants['8']=[normalized(eight)]
-    three=cv2.imread(str(ROOT/'templates/digits/visible-wall-digit-3.png'),cv2.IMREAD_GRAYSCALE)
+    three=_opt_gray('templates/digits/visible-wall-digit-3.png')
     if three is not None:variants['3']=[normalized(three)]
     hand_templates={str(n):normalized(gold(load(str(ROOT/'static-assets/extracted'/f'{n}.png')))) for n in range(1,5)}
     wind_atlas=load(str(ROOT/'static-assets/extracted/chang.png'))
     winds=[normalized(cyan(wind_atlas[:,29*(n+1):29*(n+2)])) for n in range(4)]
     hand_variants={}
-    four=cv2.imread(str(ROOT/'templates/digits/visible-hand-digit-4.png'),cv2.IMREAD_GRAYSCALE)
+    four=_opt_gray('templates/digits/visible-hand-digit-4.png')
     if four is not None:hand_variants['4']=[normalized(four)]
     return templates,variants,hand_templates,winds,hand_variants
 
 def read_round(image,*,include_seats=True):
+    scale=scale_of(image)
     templates,variants,hand_templates,winds,hand_variants=round_templates()
     wind_sample=normalized(cyan(crop_native(image,(653,308,677,331))))
     wind_scores=[]
@@ -101,8 +145,7 @@ def read_round(image,*,include_seats=True):
             template=winds[n]
             wind_scores.append((float(np.mean(abs(wind_sample-template))),n))
     wind_scores.sort()
-    wind=wind_scores[0][1] if wind_scores and wind_scores[0][0]<.34 and wind_scores[1][0]-wind_scores[0][0]>.015 else None
-    scale=scale_of(image)
+    wind=wind_scores[0][1] if wind_scores and wind_scores[0][0]<.22 and wind_scores[1][0]-wind_scores[0][0]>.06 else None
     return {'remaining':read_number(crop_native(image,(677,335,711,355)),templates,min_margin=.04,variants=variants,scale=scale),
             'hand_number':read_number(crop_native(image,(678,309,693,329)),hand_templates,variants=hand_variants,max_error=.4,scale=scale),
             'wind':wind,'wind_candidates':wind_scores,'counters':public_counters(image),'seat_identity':read_seats(image) if include_seats else {},'turn':read_turn(image),'verified':False}
@@ -159,22 +202,20 @@ class RoundSeatCache:
                 'observedSeats':identity.get('seats'),
             }
         _,old_wind,old_hand,old_honba=self.seat_key
-        old_seats=self.seat_map.get('seats') or {}
-        new_seats=identity.get('seats') or {}
         repeat=(key[1]==old_wind and key[2]==old_hand and key[3]==old_honba+1
-                and new_seats==old_seats)
+                and identity.get('seats')==self.seat_map.get('seats'))
         advanced=(key[1:3]==(old_wind+(old_hand==players),old_hand%players+1)
                   and key[3] in (0,old_honba+1))
-        rotated=(bool(old_seats) and new_seats.keys()==old_seats.keys() and all(
-            new_seats.get(p)==(3 if (sanma_mode and s==3) else (s-1)%players)
-            for p,s in old_seats.items()
-        ))
+        rotated=all(
+            identity.get('seats',{}).get(p)==(3 if (sanma_mode and s==3) else (s-1)%players)
+            for p,s in self.seat_map.get('seats',{}).items()
+        )
         if repeat or (advanced and rotated):
             self.rebind=None
             self.seat_key,self.seat_map=key,identity
             return identity
         ts=perf_counter() if now is None else now
-        sig=(key,tuple(sorted(new_seats.items())))
+        sig=(key,tuple(sorted((identity.get('seats') or {}).items())))
         if self.rebind is None or self.rebind['sig']!=sig:
             self.rebind={'sig':sig,'frames':1,'since':ts}
         else:

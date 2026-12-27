@@ -56,22 +56,37 @@ export class RiverObservationCache {
     region=result.rivers[position];region.complete=false;
     region.tiles=old.tiles.map(t=>({...structuredClone(t),tracking:{source:source.id,reason:'no matching call on last discard'}}));continue;
    }
+   const riichiCorrectedSlots=new Set();
    if(old&&region&&!canRemove&&(!source.meldSignature||unchangedMelds)){
-    // Confirmed old identities are immutable at the same occupied location.
-    // Keep a local disagreement rather than replacing the entire history.
-    const conflicts=region.tiles.map((t,i)=>({t,i,known:old.tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol)}))
+    // Confirmed old identities are immutable at the same occupied location,
+    // EXCEPT a clear sideways false -> true riichi upgrade on the same tile
+    // when this seat had not previously declared riichi.
+    const oldHasRiichi=old.tiles.some(v=>v?.sideways===true);
+    const matches=region.tiles.map((t,i)=>({t,i,known:old.tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol)}))
       .filter(({t,known})=>known&&(known.tile!==t.tile||known.sideways!==t.sideways));
+    const conflicts=[];
+    for(const item of matches){
+     const {t,i,known}=item;
+     if(!oldHasRiichi&&known.tile===t.tile&&known.sideways===false&&t.sideways===true&&t.color?.verified&&!t.tracking){
+      riichiCorrectedSlots.add(i);
+      continue;
+     }
+     conflicts.push(item);
+    }
     if(conflicts.length){
      if(result===raw)result=structuredClone(raw);
      region=result.rivers[position];
      for(const {i,known} of conflicts)region.tiles[i]={...region.tiles[i],tile:known.tile,sideways:known.sideways,tracking:{source:source.id,reason:'confirmed immutable discard retained over conflicting frame'}};
     }
    }
-   if(old?.tiles.length&&region&&!region.complete&&source.meldSignature&&source.meldSignature===meldSignature(raw)){
-    const nearby=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
+   const nearby=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
+   const oldTail=old?.tiles?.at(-1);
+   const tailFresh=Boolean(oldTail&&region?.tiles?.some(t=>!t.tracking&&nearby(t,oldTail)&&t.tile===oldTail.tile&&!!t.sideways===!!oldTail.sideways));
+   const canRetainPrefix=Boolean(old?.tiles.length&&region&&!region.complete&&!canRemove&&(unchangedMelds||tailFresh));
+   if(canRetainPrefix){
     const extra=region.tiles.filter(t=>!old.tiles.some(v=>nearby(t,v)));
     // Preserve known identities independently of completeness. Unchanged
-    // melds do not prove that no new discard was missed.
+    // melds or a directly visible old tail proves the tail was not claimed.
     const candidate={...region,tiles:[...old.tiles,...extra.map((t,i)=>({...t,column:[...old.tiles,...extra.slice(0,i)].filter(v=>v.row===t.row).length}))]};
     const ordered=extra.every((t,i)=>{
      const previous=candidate.tiles[old.tiles.length+i-1];
@@ -86,7 +101,7 @@ export class RiverObservationCache {
      region=result.rivers[position];
      region.tiles=candidate.tiles.map(t=>{
       const fresh=region.tiles.find(v=>nearby(t,v)&&v.tile===t.tile);
-      return fresh?{...fresh,row:t.row,column:t.column}:{...structuredClone(t),tracking:{source:source.id,reason:'confirmed river retained; all melds unchanged'}};
+      return fresh?{...fresh,row:t.row,column:t.column}:{...structuredClone(t),tracking:{source:source.id,reason:unchangedMelds?'confirmed river retained; all melds unchanged':'confirmed immutable river prefix retained; tail visible'}};
      });
      region.complete=verifiedMarkerExtension(old,region,scale);
      region.completeness_source=region.complete?'confirmed-prefix-and-accounted-visible-tail':'known-prefix-only-tail-unverified';
@@ -97,11 +112,24 @@ export class RiverObservationCache {
     region=result.rivers[position];region.complete=true;
     region.completeness_source='unchanged-prefix-and-contiguous-decoded-markers';
    }
-   if(region?.complete&&!region.temporally_tracked&&!region.tiles.some(t=>t.tracking)){
+   const freshFull=Boolean(region?.complete&&!region.temporally_tracked&&!region.tiles.some(t=>t.tracking));
+   const freshTailAdvance=Boolean(old&&region?.complete&&region.tiles.length>old.tiles.length&&region.tiles.slice(old.tiles.length).every(t=>!t.tracking&&t.color?.verified));
+   if(freshFull||freshTailAdvance){
     // Keep direct visual evidence independently of the decision anchor. Never
-    // promote a reconstructed observation into a new recognition source.
+    // promote a reconstructed tail into a new recognition source; an occluded
+    // immutable prefix may still advance when every appended tail tile is fresh.
     if(claim&&(region.tiles.length!==claim.slot+1||region.tiles.at(-1)?.tile!==claim.tile))this.calledTails.delete(position);
-    this.sources.set(position,{id:raw.id,round:structuredClone(r),meldSignature:meldSignature(raw),rivers:{[position]:structuredClone(region)}});
+    const savedRegion=structuredClone(region);
+    if(freshTailAdvance){
+     delete savedRegion.temporally_tracked;
+     savedRegion.tiles=savedRegion.tiles.map(t=>{const copy={...t};delete copy.tracking;return copy;});
+    }
+    // Do not overwrite unconfirmed sideways false->true upgrades in this.sources
+    // until live-cycle completes 2-frame reviseOlderDiscard confirmation and calls patch().
+    for(const idx of riichiCorrectedSlots){
+     if(savedRegion.tiles[idx])savedRegion.tiles[idx].sideways=false;
+    }
+    this.sources.set(position,{id:raw.id,round:structuredClone(r),meldSignature:meldSignature(raw)??source?.meldSignature??null,rivers:{[position]:savedRegion}});
    }else if(this.sources.has(position))result=trackOccludedRivers(this.sources.get(position),result);
   }
   return result;
@@ -125,7 +153,6 @@ export function verifiedMarkerExtension(old,next,scale=1){
  const inside=(t,b)=>t.center&&t.center[0]>=b[0]-pad&&t.center[0]<=b[0]+b[2]+pad&&t.center[1]>=b[1]-pad&&t.center[1]<=b[1]+b[3]+pad;
  if(Number.isInteger(next.face_count)&&next.face_count>next.tiles.length)return false;
  if(boxes?.some(b=>!next.tiles.some(t=>inside(t,b))))return false;
- if(next.tiles.length===old.tiles.length&&(!boxes?.length||boxes.some(b=>next.tiles.filter(t=>inside(t,b)).length!==1)))return false;
  const distance=(a,b)=>Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1]);
  if(old.tiles.some((t,i)=>t.tile!==next.tiles[i]?.tile||t.sideways!==next.tiles[i]?.sideways||distance(t,next.tiles[i])>nearTol))return false;
  // All new identities must be directly decoded, in consecutive row/column
@@ -217,8 +244,11 @@ export function trackOccludedRivers(previous,current){
  const out=structuredClone(current);let changed=false;
  for(const position of GAME.positions){
   const old=previous.rivers?.[position],next=out.rivers?.[position];
-  if(old?.complete&&next&&!next.complete&&meldSignature(previous)&&meldSignature(previous)===meldSignature(current)){
-   const near=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
+  const near=(a,b)=>a.center&&b.center&&Math.hypot(a.center[0]-b.center[0],a.center[1]-b.center[1])<nearTol;
+  const oldTail=old?.tiles?.at(-1);
+  const tailFresh=Boolean(oldTail&&next?.tiles?.some(t=>!t.tracking&&near(t,oldTail)&&t.tile===oldTail.tile&&!!t.sideways===!!oldTail.sideways));
+  const unchangedMelds=Boolean(meldSignature(previous)&&meldSignature(previous)===meldSignature(current));
+  if(old?.complete&&old.tiles.length&&next&&!next.complete&&(unchangedMelds||tailFresh)){
    const candidate={...next,tiles:[...old.tiles.map(t=>{
     const fresh=next.tiles.find(n=>near(n,t)&&n.tile===t.tile&&n.sideways===t.sideways);
     return fresh??{...t,tracking:{source:previous.id,reason:'confirmed history; current old face occluded'}};

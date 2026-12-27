@@ -3,6 +3,11 @@ function allNorthsVisible(strip){
  return Number.isInteger(strip?.count)&&strip.count>0&&strip.count<=4&&
   strip.tiles?.filter(t=>t.tile==='Z4'&&!t.tracking&&t.color?.verified).length===strip.count;
 }
+export function effectivePrevKitaCount(strip,now){
+ if(Number.isInteger(strip?.count))return strip.count;
+ if(Number.isInteger(now)&&now>0&&strip&&strip.count==null&&strip.face_count===0&&!(strip.tiles?.length)&&!(strip.rejected?.length))return 0;
+ return null;
+}
 export function confirmedNorthStock(strip){
  return allNorthsVisible(strip)||(!!strip?.verifiedNorthFrameId&&
   Number.isInteger(strip.count)&&strip.count>0&&strip.count<=4&&

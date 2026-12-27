@@ -47,6 +47,8 @@
             <span id="global-status-text">待机</span>
           </span>
 
+          <span class="uptime-pill tabular-nums" id="global-uptime-pill" hidden title="当前会话已运行时长">00:00</span>
+
           <span class="sse-dot-wrap" id="sse-badge" title="实时流连接状态">
             <span class="conn-dot"></span>
           </span>
@@ -81,8 +83,14 @@
             <button class="btn btn-xs btn-danger-soft" id="topbar-stop-btn" type="button" title="立即停止">立即停止</button>
           </div>
 
+          <button class="icon-btn" id="theme-toggle-btn" type="button" title="切换和纸日光 / 天守夜幕主题 (D)" aria-label="切换明暗主题">
+            <svg class="icon" id="theme-icon" viewBox="0 0 18 18"><path d="M13.8 11.4A5.8 5.8 0 0 1 6.6 4.2a6 6 0 1 0 7.2 7.2Z"/></svg>
+          </button>
+          <button class="icon-btn" id="lowpower-toggle-btn" type="button" title="低耗挂机模式：关闭花瓣粒子、视差与非必要动效 (P)" aria-label="低耗挂机模式">
+            <svg class="icon" viewBox="0 0 18 18"><path d="M14.5 3.5C9.5 3.5 5 6.3 4.2 11.4c-.2 1.3.4 2.5 1.7 2.8 5.1.8 8.6-3.7 8.6-10.7Z"/><path d="M3.5 14.5c2.2-2.2 4.8-4.5 8-6.4"/></svg>
+          </button>
           <button class="icon-btn is-active" id="cutin-toggle-btn" type="button" title="对局自动切入特效开关" aria-label="对局自动切入特效">
-            <svg class="icon" viewBox="0 0 18 18"><path d="M9.8 2.4 4.2 10h4.3l-.3 5.6L13.8 8H9.5Z"/></svg>
+            <svg class="icon" viewBox="0 0 18 18"><path d="M9 2.2 10.6 7.4 15.8 9l-5.2 1.6L9 15.8l-1.6-5.2L2.2 9l5.2-1.6Z"/><path d="M14.2 2.8v2.2M13.1 3.9h2.2"/></svg>
           </button>
           <button class="icon-btn is-active" id="ambient-toggle-btn" type="button" title="花瓣流风特效" aria-label="花瓣流风特效">
             <svg class="icon" viewBox="0 0 18 18"><path d="M9 2.6c2.6 2.1 4.2 4.3 4.2 6.6a4.2 4.2 0 1 1-8.4 0c0-2.3 1.6-4.5 4.2-6.6Z"/><path d="M9 6.5v5"/></svg>
@@ -116,86 +124,173 @@
         <div class="workspace-grid" id="workspace-grid">
           <!-- Left Embedded Floating Control Dock -->
           <aside class="control-dock" id="control-dock">
-            <form id="launch-form" class="surface dock-card" autocomplete="off">
-              <div class="dock-card-bar">
-                <span class="section-label">场次</span>
-                <button type="button" class="text-action dock-collapse-btn" id="dock-collapse-btn" title="收起控制面板以全屏观战">
-                  <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M11 4.2 6 9l5 4.8"/></svg>
-                  <span>收起</span>
-                </button>
-              </div>
-              <div class="dock-section">
-                <div class="ms-mode-grid" role="radiogroup" aria-label="场次人数">
-                  <button type="button" class="ms-art-btn ms-mode-btn is-active" data-field="players" data-value="4" title="四人东">
-                    <img class="ms-art-word ms-word-mode" src="/assets/majsoul-ui/mode_4p_east.png" alt="四人东" draggable="false" />
-                    <span class="ms-art-sub" id="yonma-engine-tag">听风</span>
-                  </button>
-                  <button type="button" class="ms-art-btn ms-mode-btn" data-field="players" data-value="3" title="三人东">
-                    <img class="ms-art-word ms-word-mode" src="/assets/majsoul-ui/mode_3p_east.png" alt="三人东" draggable="false" />
-                    <span class="ms-art-sub" id="sanma-engine-tag">听元</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="dock-section">
-                <div class="section-label">开局策略</div>
-                <div class="ms-room-stack" role="radiogroup" aria-label="房间选择">
-                  <button type="button" class="ms-room-wait-btn is-active" data-field="room" data-value="">
-                    <span class="ms-wait-dot" aria-hidden="true"></span>
-                    <span>等待进入对局</span>
-                  </button>
-                  <div class="ms-room-grid">
-                    <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="bronze" title="铜之间">
-                      <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_bronze.png" alt="铜之间" draggable="false" />
+            <form id="launch-form" class="surface dock-card dock-shell" autocomplete="off">
+              <div class="dock-scroll-body">
+                <div class="dock-section dock-preset-section">
+                  <div class="dock-card-bar">
+                    <span class="section-label">快捷预设</span>
+                    <button type="button" class="text-action dock-collapse-btn" id="dock-collapse-btn" title="收起控制面板以全屏观战 ([)">
+                      <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M11 4.2 6 9l5 4.8"/></svg>
+                      <span>收起</span>
                     </button>
-                    <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="silver" title="银之间">
-                      <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_silver.png" alt="银之间" draggable="false" />
+                  </div>
+                  <div class="dock-preset-bar">
+                    <select id="preset-select" class="clean-select preset-select" aria-label="启动预设">
+                      <option value="">自定义配置</option>
+                    </select>
+                    <button type="button" class="icon-btn icon-btn-sm" id="preset-save-btn" title="将当前参数保存为自定义预设" aria-label="保存预设">
+                      <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M3.5 3.5h8.8l2.2 2.2v8.8a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M6 3.5v3.5h5.5V3.5M6 14.5v-4.2h6v4.2"/></svg>
                     </button>
-                    <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="gold" title="金之间">
-                      <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_gold.png" alt="金之间" draggable="false" />
-                    </button>
-                    <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="jade" title="玉之间">
-                      <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_jade.png" alt="玉之间" draggable="false" />
+                    <button type="button" class="icon-btn icon-btn-sm" id="preset-delete-btn" hidden title="删除当前自定义预设" aria-label="删除预设">
+                      <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M4 5.5h10M6.8 5.5V4h4.4v1.5M5.5 5.5l.6 8.8h5.8l.6-8.8"/></svg>
                     </button>
                   </div>
                 </div>
-              </div>
 
-              <div class="dock-section">
-                <div class="section-label">运行方式</div>
-                <div class="switch-list">
-                  <label class="switch-row">
-                    <span class="switch-name">快速接管</span>
-                    <input type="checkbox" id="opt-fast-start" />
-                    <span class="switch-ui" aria-hidden="true"></span>
-                  </label>
-                  <label class="switch-row">
-                    <span class="switch-name">短预算模式</span>
-                    <input type="checkbox" id="opt-short-only" />
-                    <span class="switch-ui" aria-hidden="true"></span>
-                  </label>
-                </div>
-              </div>
-
-              <!-- Target Game Window Selector -->
-              <div class="dock-section">
-                <div class="section-label-row">
-                  <span class="section-label">目标雀魂窗口</span>
-                  <button type="button" class="text-action" id="probe-window-btn" title="刷新检测当前打开的雀魂窗口">
-                    <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M14.5 9a5.5 5.5 0 1 1-1.3-3.6"/><path d="M14.5 3.3v2.8h-2.8"/></svg>
-                    <span>刷新</span>
-                  </button>
-                </div>
-                <div class="window-picker" id="window-picker">
-                  <div class="window-status-line is-muted">
-                    <span class="win-dot"></span>
-                    <span>正在检测雀魂窗口…</span>
+                <div class="dock-section">
+                  <div class="section-label">场次与局制</div>
+                  <div class="ms-mode-grid" role="radiogroup" aria-label="场次人数">
+                    <button type="button" class="ms-art-btn ms-mode-btn is-active" data-field="players" data-value="4" title="四人场">
+                      <img class="ms-art-word ms-word-mode" src="/assets/majsoul-ui/mode_4p_east.png" alt="四人场" draggable="false" />
+                      <span class="ms-art-sub" id="yonma-engine-tag">听风</span>
+                    </button>
+                    <button type="button" class="ms-art-btn ms-mode-btn" data-field="players" data-value="3" title="三人场">
+                      <img class="ms-art-word ms-word-mode" src="/assets/majsoul-ui/mode_3p_east.png" alt="三人场" draggable="false" />
+                      <span class="ms-art-sub" id="sanma-engine-tag">听元</span>
+                    </button>
+                  </div>
+                  <div class="ms-mode-grid ms-wind-grid" role="radiogroup" aria-label="局制选择">
+                    <button type="button" class="ms-room-wait-btn is-active" data-field="scheduledWinds" data-value="1" title="东风战（默认）">
+                      <span>东风战</span>
+                    </button>
+                    <button type="button" class="ms-room-wait-btn" data-field="scheduledWinds" data-value="2" title="半庄战（东南战）">
+                      <span>半庄战</span>
+                    </button>
                   </div>
                 </div>
+
+                <div class="dock-section">
+                  <div class="section-label">开局策略</div>
+                  <div class="ms-room-stack" role="radiogroup" aria-label="房间选择">
+                    <button type="button" class="ms-room-wait-btn is-active" data-field="room" data-value="">
+                      <span class="ms-wait-dot" aria-hidden="true"></span>
+                      <span>等待进入对局</span>
+                    </button>
+                    <div class="ms-room-grid">
+                      <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="bronze" title="铜之间">
+                        <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_bronze.png" alt="铜之间" draggable="false" />
+                      </button>
+                      <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="silver" title="银之间">
+                        <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_silver.png" alt="银之间" draggable="false" />
+                      </button>
+                      <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="gold" title="金之间">
+                        <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_gold.png" alt="金之间" draggable="false" />
+                      </button>
+                      <button type="button" class="ms-art-btn ms-room-btn" data-field="room" data-value="jade" title="玉之间">
+                        <img class="ms-art-word ms-word-room" src="/assets/majsoul-ui/room_jade.png" alt="玉之间" draggable="false" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="dock-section">
+                  <div class="section-label">运行方式</div>
+                  <div class="switch-list switch-grid-2">
+                    <label class="switch-row switch-cell" title="v18 默认开启：检测对手鸣牌停顿并结合假延迟反制推断手牌 (--naku / --no-naku)">
+                      <span class="switch-name">鸣牌读牌</span>
+                      <input type="checkbox" id="opt-naku" checked />
+                      <span class="switch-ui" aria-hidden="true"></span>
+                    </label>
+                    <label class="switch-row switch-cell" title="打完当前这一场后自动结束，不再续战 (--single)">
+                      <span class="switch-name">单场即停</span>
+                      <input type="checkbox" id="opt-single-match" />
+                      <span class="switch-ui" aria-hidden="true"></span>
+                    </label>
+                    <label class="switch-row switch-cell" title="跳过启动自检与开局流程，立即接管对局 (-f)">
+                      <span class="switch-name">快速接管</span>
+                      <input type="checkbox" id="opt-fast-start" />
+                      <span class="switch-ui" aria-hidden="true"></span>
+                    </label>
+                    <label class="switch-row switch-cell" title="使用 3p5→2p2 短预算思考档位 (-l)">
+                      <span class="switch-name">短预算</span>
+                      <input type="checkbox" id="opt-short-only" />
+                      <span class="switch-ui" aria-hidden="true"></span>
+                    </label>
+                  </div>
+
+                  <details class="dock-advanced" id="dock-advanced">
+                    <summary class="dock-advanced-summary">
+                      <span>高级与启动命令预览</span>
+                      <svg class="icon icon-xs adv-chevron" viewBox="0 0 18 18"><path d="M5 7l4 4 4-4"/></svg>
+                    </summary>
+                    <div class="dock-advanced-body">
+                      <label class="switch-row is-compact" title="保留本会话全部过程截图用于排障 (-d)">
+                        <span class="switch-name">保存全量截图 (-d)</span>
+                        <input type="checkbox" id="opt-save-screenshots" />
+                        <span class="switch-ui" aria-hidden="true"></span>
+                      </label>
+                      <div class="cmd-preview-box">
+                        <code class="cmd-preview-code mono" id="launch-cmd-preview">node resident.mjs -4</code>
+                        <button type="button" class="text-action cmd-copy-btn" id="copy-cmd-btn" title="复制等效命令行">复制</button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <!-- Target Game Window Selector -->
+                <div class="dock-section">
+                  <div class="section-label-row">
+                    <span class="section-label">目标雀魂窗口</span>
+                    <button type="button" class="text-action" id="probe-window-btn" title="刷新检测当前打开的雀魂窗口">
+                      <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M14.5 9a5.5 5.5 0 1 1-1.3-3.6"/><path d="M14.5 3.3v2.8h-2.8"/></svg>
+                      <span>刷新</span>
+                    </button>
+                  </div>
+                  <div class="window-picker" id="window-picker">
+                    <div class="window-status-line is-muted">
+                      <span class="win-dot"></span>
+                      <span>正在检测雀魂窗口…</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Compact 4-stage Startup Pipeline (Embedded in Dock Scroll Body) -->
+                <div class="dock-section pipeline-embedded">
+                  <div class="section-label-row">
+                    <span class="section-label">自检状态</span>
+                    <span class="micro-pill tabular-nums" id="pipeline-summary">待机</span>
+                  </div>
+                  <ol class="pipeline-steps pipeline-grid-2" id="pipeline-list">
+                    <li class="pipe-row" data-stage="recognition">
+                      <span class="pipe-indicator"></span>
+                      <span class="pipe-name">图像识别</span>
+                      <span class="pipe-detail">等待</span>
+                      <span class="pipe-time tabular-nums">—</span>
+                    </li>
+                    <li class="pipe-row" data-stage="primaryEngine">
+                      <span class="pipe-indicator"></span>
+                      <span class="pipe-name">主决策引擎</span>
+                      <span class="pipe-detail">等待</span>
+                      <span class="pipe-time tabular-nums">—</span>
+                    </li>
+                    <li class="pipe-row" data-stage="reducedEngine">
+                      <span class="pipe-indicator"></span>
+                      <span class="pipe-name">降档引擎</span>
+                      <span class="pipe-detail">等待</span>
+                      <span class="pipe-time tabular-nums">—</span>
+                    </li>
+                    <li class="pipe-row" data-stage="operation">
+                      <span class="pipe-indicator"></span>
+                      <span class="pipe-name">静默操作</span>
+                      <span class="pipe-detail">等待</span>
+                      <span class="pipe-time tabular-nums">—</span>
+                    </li>
+                  </ol>
+                </div>
               </div>
 
-              <!-- Primary Launch / Stop Actions -->
-              <div class="dock-actions">
+              <!-- Sticky Pinned Bottom Primary Launch / Stop Actions -->
+              <div class="dock-actions dock-actions-pinned">
                 <div class="action-group" id="console-action-bar">
                   <button type="submit" class="btn btn-primary btn-block btn-launch-glow" id="start-btn">
                     <svg class="icon" viewBox="0 0 18 18"><path d="M5.6 3.8 14 9l-8.4 5.2Z" fill="currentColor" stroke="none"/></svg>
@@ -213,40 +308,6 @@
                 </div>
               </div>
             </form>
-
-            <!-- Compact 4-stage Startup Pipeline -->
-            <section class="surface pipeline-card">
-              <div class="card-head">
-                <span class="card-kicker">自检状态</span>
-                <span class="micro-pill tabular-nums" id="pipeline-summary">待机</span>
-              </div>
-              <ol class="pipeline-steps" id="pipeline-list">
-                <li class="pipe-row" data-stage="recognition">
-                  <span class="pipe-indicator"></span>
-                  <span class="pipe-name">图像识别</span>
-                  <span class="pipe-detail">等待检查</span>
-                  <span class="pipe-time tabular-nums">—</span>
-                </li>
-                <li class="pipe-row" data-stage="primaryEngine">
-                  <span class="pipe-indicator"></span>
-                  <span class="pipe-name">主决策引擎</span>
-                  <span class="pipe-detail">等待检查</span>
-                  <span class="pipe-time tabular-nums">—</span>
-                </li>
-                <li class="pipe-row" data-stage="reducedEngine">
-                  <span class="pipe-indicator"></span>
-                  <span class="pipe-name">降档引擎</span>
-                  <span class="pipe-detail">等待检查</span>
-                  <span class="pipe-time tabular-nums">—</span>
-                </li>
-                <li class="pipe-row" data-stage="operation">
-                  <span class="pipe-indicator"></span>
-                  <span class="pipe-name">静默操作</span>
-                  <span class="pipe-detail">等待检查</span>
-                  <span class="pipe-time tabular-nums">—</span>
-                </li>
-              </ol>
-            </section>
           </aside>
 
           <!-- Right Stage: Shrine Companion + Tactile Mahjong Tabletop + Light Chronicle Log -->
@@ -265,9 +326,17 @@
                   <span class="seal-tag is-vermilion" id="live-posture-badge" hidden>—</span>
                   <span class="account-tag" id="live-account-tag" hidden>—</span>
                   <span class="round-meta tabular-nums" id="live-round-meta"></span>
+                  <span class="wall-meter" id="live-wall-meter" hidden title="牌山剩余进度">
+                    <span class="wall-meter-track"><span class="wall-meter-fill" id="live-wall-meter-fill"></span></span>
+                  </span>
                 </div>
 
                 <div class="tabletop-head-right">
+                  <button type="button" class="btn btn-xs btn-amber-soft" id="exit-demo-btn" hidden title="退出模拟预览并返回待机状态">退出演示</button>
+                  <button type="button" class="text-action river-toggle-btn" id="live-river-toggle" hidden aria-expanded="false" title="展开或收起各家完整牌河与副露 (R)">
+                    <svg class="icon icon-xs" viewBox="0 0 18 18"><rect x="2.5" y="3.5" width="13" height="3.2" rx="1"/><rect x="2.5" y="8.2" width="13" height="3.2" rx="1"/><rect x="2.5" y="12.9" width="8.5" height="2.4" rx="1"/></svg>
+                    <span>完整牌河</span>
+                  </button>
                   <span class="readonly-pill" id="live-readonly-pill" hidden title="仅用于实时观战与思考透视，不可在此操作打牌">仅观察</span>
                   <div class="tabletop-dora" id="live-dora-wrap" hidden>
                     <span class="dora-label">宝牌指示</span>
@@ -306,12 +375,21 @@
                       <div class="idle-stage-tips">
                         <div class="idle-tip-item">
                           <span class="idle-tip-dot"></span>
-                          <span>入局后左侧实时呈现各家本巡弃牌、对手听牌率、候选评估与双折线</span>
+                          <span>入局后左侧实时呈现各家点差与弃牌、听牌/放铳风险、鸣牌读牌线索与双折线</span>
                         </div>
                         <div class="idle-tip-item">
                           <span class="idle-tip-dot"></span>
-                          <span>右侧执牌侍者常驻主舞台，实时浮现思考独白、听牌与打点目标</span>
+                          <span>悬停任意手牌或候选动作可联动高亮场上同种牌；支持暗色夜幕与低耗挂机模式</span>
                         </div>
+                      </div>
+
+                      <div class="idle-quick-actions">
+                        <button type="button" class="btn btn-sm btn-accent-soft" id="preview-demo-btn" title="加载静态示例数据预览对局界面，不会操作任何真实游戏窗口">
+                          <svg class="icon icon-xs" viewBox="0 0 18 18"><path d="M2.2 9s2.7-4.5 6.8-4.5S15.8 9 15.8 9s-2.7 4.5-6.8 4.5S2.2 9 2.2 9Z"/><circle cx="9" cy="9" r="2.1"/></svg>
+                          <span>预览对局界面</span>
+                        </button>
+                        <button type="button" class="btn btn-sm btn-ghost" id="open-system-quick-btn">系统诊断</button>
+                        <button type="button" class="btn btn-sm btn-ghost" id="open-stats-quick-btn">战绩统计</button>
                       </div>
                     </div>
 
@@ -320,13 +398,16 @@
                       <!-- 1. Seats, Scores, Opponent Tenpai Rate & Latest Turn Discard -->
                       <div class="live-seats-wrap">
                         <div class="live-seats-bar" id="live-scores-strip"></div>
-                        <button type="button" class="text-action river-toggle-btn" id="live-river-toggle" hidden aria-expanded="false">
-                          <span>完整牌河</span>
-                        </button>
                       </div>
                       <div class="live-rivers-drawer" id="live-rivers-drawer" hidden></div>
 
-                      <!-- 2. Current Decision Highlight + Hidden Engine Deep Insights -->
+                      <!-- 1b. --naku Call-Wait Evidence Strip -->
+                      <div class="naku-clues-bar" id="live-naku-clues" hidden></div>
+
+                      <!-- 1c. SOHTI-Prod Opponent Beliefs Panel -->
+                      <div class="live-beliefs-panel" id="live-beliefs-panel" hidden></div>
+
+                      <!-- 2. Current Decision Highlight + Fold Balance + Hidden Engine Deep Insights -->
                       <div class="decision-banner" id="live-decision-card">
                         <div class="decision-main">
                           <div class="decision-action-line">
@@ -335,12 +416,13 @@
                             <span class="seal-tag is-jade" id="live-first-open-badge" hidden></span>
                             <span class="seal-tag is-vermilion" id="live-yakuman-badge" hidden></span>
                             <span class="decision-at tabular-nums" id="live-decision-time"></span>
+                            <span class="decision-timing-inline tabular-nums" id="live-decision-timing" hidden></span>
                           </div>
                           <div class="decision-metrics tabular-nums" id="live-decision-metrics"></div>
-                          <div class="engine-hidden-strip tabular-nums" id="live-hidden-insights" hidden></div>
-                        </div>
-                        <div class="decision-foot tabular-nums">
-                          <span id="live-decision-timing" hidden></span>
+                          <div class="decision-meta-row">
+                            <div class="fold-balance-strip tabular-nums" id="live-fold-meter" hidden></div>
+                            <div class="engine-hidden-strip tabular-nums" id="live-hidden-insights" hidden></div>
+                          </div>
                         </div>
                       </div>
 
@@ -355,46 +437,28 @@
                         </div>
                       </section>
 
-                      <!-- 4. Separate Clean Charts: Valuation Curve + Win Probability Curve -->
-                      <div class="live-charts-split">
-                        <section class="mind-panel live-chart-card">
-                          <div class="live-chart-card-head">
-                            <div class="live-chart-title-group">
-                              <span class="chart-dot-mark is-val"></span>
-                              <span class="mind-panel-title">局面价值</span>
-                            </div>
-                            <span class="val-headline-num tabular-nums" id="live-val-headline">—</span>
+                      <!-- 4. Dual Curve: Valuation + Win/Ron Probability Trajectory -->
+                      <section class="mind-panel live-valuation-panel">
+                        <div class="mind-panel-head">
+                          <div class="val-head-left">
+                            <span class="mind-panel-title">局势走势</span>
+                            <span class="val-headline-num tabular-nums" id="live-val-headline"></span>
                           </div>
-                          <div class="live-single-chart-box" id="live-val-chart"></div>
-                        </section>
-
-                        <section class="mind-panel live-chart-card">
-                          <div class="live-chart-card-head">
-                            <div class="live-chart-title-group">
-                              <span class="chart-dot-mark is-win"></span>
-                              <span class="mind-panel-title">和牌率</span>
-                            </div>
-                            <span class="val-headline-num tabular-nums" id="live-win-headline">—</span>
+                          <div class="filter-pills chart-mode-tabs" id="live-chart-mode-tabs" role="tablist" aria-label="走势图模式">
+                            <button type="button" class="filter-pill is-active" data-live-chart="dual">价值·和牌</button>
+                            <button type="button" class="filter-pill" data-live-chart="prob">和牌·放铳</button>
                           </div>
-                          <div class="live-single-chart-box" id="live-win-chart"></div>
-                        </section>
-                      </div>
+                        </div>
+                        <div class="live-val-chart-box" id="live-val-chart"></div>
+                      </section>
                     </div>
                   </div>
 
-                  <!-- RIGHT HALF: Permanent Full-Body Companion Hero + Floating Thinking & Tenpai/Goal HUD -->
+                  <!-- RIGHT HALF: Permanent Full-Body Companion Hero + Structured Thinking & Tenpai/Goal HUD -->
                   <aside class="stage-companion-hero" id="live-companion-theatre">
                     <div class="shrine-aura-ring" aria-hidden="true"></div>
 
-                    <!-- Permanent Full-Body Character Portrait (NEVER moves or shrinks between idle & live!) -->
-                    <div class="shrine-figure-stage" id="shrine-figure-stage" title="轻点与执牌侍者互动">
-                      <div class="figure-parallax-layer" id="figure-parallax-layer">
-                        <img id="companion-full-img" class="companion-full-img" alt="执牌侍者立绘" draggable="false" />
-                      </div>
-                      <div class="pat-hearts" id="pat-hearts" aria-hidden="true"></div>
-                    </div>
-
-                    <!-- Floating Top Thinking Speech Bubble (Visible in Live Mode) -->
+                    <!-- Top Thinking Speech Bubble (Visible in Live Mode, above portrait — never blocks face) -->
                     <div class="live-thought-bubble" id="live-thought-bubble" hidden>
                       <div class="thought-bubble-head">
                         <span class="thought-status-dot" id="live-thought-dot" aria-hidden="true"></span>
@@ -409,7 +473,15 @@
                       </div>
                     </div>
 
-                    <!-- Floating Bottom Tenpai & Goal Overlay (Replaces Route Analysis!) -->
+                    <!-- Permanent Full-Body Character Portrait (Framed cleanly between bubble & HUD in live mode) -->
+                    <div class="shrine-figure-stage" id="shrine-figure-stage" title="轻点与执牌侍者互动">
+                      <div class="figure-parallax-layer" id="figure-parallax-layer">
+                        <img id="companion-full-img" class="companion-full-img" alt="执牌侍者立绘" draggable="false" />
+                      </div>
+                      <div class="pat-hearts" id="pat-hearts" aria-hidden="true"></div>
+                    </div>
+
+                    <!-- Bottom Tenpai & Goal HUD (Docked below portrait in live mode) -->
                     <div class="companion-goal-hud" id="live-goal-hud" hidden>
                       <div class="goal-hud-head">
                         <div class="goal-hud-title-row">
@@ -450,11 +522,16 @@
               <div class="tabletop-foot tabular-nums">
                 <span>决策 <strong id="stat-decisions">0</strong></span>
                 <span>局数 <strong id="stat-hands">0</strong></span>
+                <span class="foot-metric-optional" id="stat-avg-ms-wrap" hidden>均耗时 <strong id="stat-avg-ms">—</strong></span>
+                <span class="foot-metric-optional" id="stat-engine-meta-wrap" hidden><strong id="stat-engine-meta">—</strong></span>
                 <span>纠偏 <strong id="stat-recoveries">0</strong></span>
-                <span>异常 <strong id="stat-errors">0</strong></span>
+                <button type="button" class="foot-alert-btn" id="stat-errors-btn" title="点击筛选异常日志">
+                  <span>异常</span>
+                  <strong id="stat-errors">0</strong>
+                </button>
                 <span class="foot-spacer"></span>
                 <span class="foot-status" id="live-status-caption">听风执牌就绪</span>
-                <button type="button" class="foot-log-pill" id="log-toggle-btn" aria-expanded="false" aria-controls="log-viewport" title="展开或收起运行日志">
+                <button type="button" class="foot-log-pill" id="log-toggle-btn" aria-expanded="false" aria-controls="log-viewport" title="展开或收起运行日志 (L)">
                   <svg class="icon icon-xs log-chevron" viewBox="0 0 18 18"><path d="M5 11l4-4 4 4"/></svg>
                   <span>运行日志</span>
                   <span class="micro-pill tabular-nums" id="log-count-badge">0 行</span>
@@ -858,6 +935,38 @@
     </div>
   </div>
 
+  <!-- MODAL: Save Custom Preset -->
+  <div class="modal-backdrop" id="preset-save-modal" hidden role="dialog" aria-modal="true" aria-labelledby="preset-save-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="preset-save-modal-title">保存自定义预设</h3>
+        <button type="button" class="icon-btn" data-close-modal="preset-save-modal" aria-label="关闭">
+          <svg class="icon" viewBox="0 0 18 18"><path d="M4.5 4.5 13.5 13.5M13.5 4.5 4.5 13.5"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <form id="preset-save-form" class="preset-modal-form" autocomplete="off">
+          <label class="field-group">
+            <span class="field-label">预设名称</span>
+            <input type="text" id="preset-name-input" class="field-input" maxlength="40" placeholder="例如：四麻金东单场" required />
+          </label>
+          <label class="field-group">
+            <span class="field-label">备注说明（可选）</span>
+            <input type="text" id="preset-desc-input" class="field-input" maxlength="120" placeholder="记录用途或场次习惯" />
+          </label>
+          <div class="field-group">
+            <span class="field-label">将保存的等效命令（不绑定窗口 HWND）</span>
+            <code class="cmd-preview-code mono preset-modal-cmd" id="preset-modal-cmd">node resident.mjs -4</code>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-sm btn-ghost" data-close-modal="preset-save-modal">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" id="preset-save-confirm-btn">保存预设</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: Shortcuts Help -->
   <div class="modal-backdrop" id="shortcuts-modal" hidden role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
     <div class="modal-card">
@@ -870,12 +979,17 @@
       <div class="modal-body">
         <ul class="shortcut-list">
           <li><span>返回主舞台 / 展开子页面（战绩 → 诊断）</span><span class="kbd-group"><kbd>1</kbd><span class="kbd-sep">–</span><kbd>6</kbd></span></li>
-          <li><span>待机时启动听风执牌</span><span class="kbd-group"><kbd>Ctrl</kbd><span class="kbd-sep">+</span><kbd>Enter</kbd></span></li>
+          <li><span>待机时启动听风执牌</span><span class="kbd-group"><kbd>⌘/Ctrl</kbd><span class="kbd-sep">+</span><kbd>Enter</kbd></span></li>
           <li><span>运行中切换「本场结束后停止」</span><span class="kbd-group"><kbd>Alt</kbd><span class="kbd-sep">+</span><kbd>S</kbd></span></li>
+          <li><span>展开 / 收起运行日志抽屉</span><span class="kbd-group"><kbd>L</kbd></span></li>
+          <li><span>收起 / 展开左侧控制面板</span><span class="kbd-group"><kbd>[</kbd></span></li>
+          <li><span>对局中展开 / 收起完整牌河</span><span class="kbd-group"><kbd>R</kbd></span></li>
+          <li><span>切换和纸日光 / 天守夜幕主题</span><span class="kbd-group"><kbd>D</kbd></span></li>
+          <li><span>切换低耗挂机模式</span><span class="kbd-group"><kbd>P</kbd></span></li>
           <li><span>聚焦当前视图搜索框</span><span class="kbd-group"><kbd>/</kbd></span></li>
           <li><span>决策复盘：自动播放 / 暂停</span><span class="kbd-group"><kbd>Space</kbd></span></li>
           <li><span>灯箱翻页 / 决策复盘切换上下手</span><span class="kbd-group"><kbd>←</kbd><span class="kbd-sep">/</span><kbd>→</kbd></span></li>
-          <li><span>关闭浮层 / 截图灯箱</span><span class="kbd-group"><kbd>Esc</kbd></span></li>
+          <li><span>关闭浮层 / 日志 / 截图灯箱</span><span class="kbd-group"><kbd>Esc</kbd></span></li>
         </ul>
       </div>
     </div>

@@ -27,8 +27,44 @@ export function tileName(value){
  return '未识别';
 }
 const tiles=a=>Array.isArray(a)?a.map(tileName).join(' '):'未识别';
+const callWaitGoldLabels=Object.freeze({
+ cold_start:'开局',
+ probe_cooldown:'假停顿冷却',
+ short_pause:'短停',
+ long_pause:'长停',
+});
+const formatPositionList=list=>{
+ const names=(list??[]).map(p=>positions[p]).filter(Boolean);
+ return names.length<=2?names.join('或'):`${names.slice(0,-1).join('、')}或${names.at(-1)}`;
+};
 export function callWaitNotice(event){
- return `鸣牌推断：${waitPositions(event).map(p=>positions[p]).join('或')}有≥2张${tileName(event.tile)}`;
+ if(event.kind==='fake_pause_probe'){
+  const secNum=Number.isFinite(event.signal?.wait_ms)?`${(event.signal.wait_ms/1000).toFixed(1)}s`:'?s';
+  const cdSec=Number.isFinite(event.signal?.cooldown_ms)?Math.round(event.signal.cooldown_ms/1000):50;
+  return `假停顿：${secNum}，${cdSec}s内停顿可信`;
+ }
+ const who=formatPositionList(waitPositions(event));
+ if(event.kind==='pair_narrowed'){
+  if(event.signal?.reason==='fast_pass'){
+   const excl=formatPositionList(event.excluded_positions);
+   return `推断收窄：${who}≥2${tileName(event.tile)}（秒过排除${excl}）`;
+  }
+  const conf=Number.isFinite(event.confidence)?`（${Math.round(event.confidence*100)}%）`:'';
+  return `推断锁定：${who}≥2${tileName(event.tile)}${conf}`;
+ }
+ if(event.kind==='evidence_revoked'){
+  if(event.revoked_kind==='chi_shape')return `推断撤销：${who}吃${tileName(event.tile)}（秒过）`;
+  return `推断撤销：≥2${tileName(event.tile)}（秒过）`;
+ }
+ const parts=[];
+ if(Number.isFinite(event.signal?.wait_ms))parts.push(`${(event.signal.wait_ms/1000).toFixed(1)}s`);
+ if(Number.isFinite(event.confidence))parts.push(`${Math.round(event.confidence*100)}%`);
+ const goldTag=callWaitGoldLabels[event.signal?.gold_reason];
+ if(goldTag)parts.push(goldTag);
+ const detail=parts.length?`（${parts.join(' ')}）`:'';
+ if(event.kind==='chi_shape')return `停顿推断：${who}吃${tileName(event.tile)}形${detail}`;
+ if(event.kind==='pair_hold')return `停顿推断：${who}≥2${tileName(event.tile)}${detail}`;
+ return `停顿推断：${who}≥2${tileName(event.tile)}`;
 }
 export const firstOpenReasonLabels=Object.freeze({
  value_honor_pon:'碰役牌',
@@ -292,10 +328,10 @@ export function logCategory(text){
  }
  if(/^听牌[：提]/.test(text))return 'tenpai';
  if(/^(摸牌 |等待决策：)/.test(text))return 'draw';
- if(/^[东南西北]家 |^鸣牌推断：|^新增宝牌指示牌：/.test(text))return 'opponent';
+ if(/^[东南西北]家 |^停顿推断：|^假停顿：|^推断(?:锁定|收窄|撤销)：|^新增宝牌指示牌：/.test(text))return 'opponent';
  if(/^决策 |^操作已发送/.test(text))return 'decision';
  if(/^本局结算：/.test(text))return 'settlement';
- if(/^(?:鸣牌未执行：|已纠正|鸣牌组合已纠正|未识别到目标按钮|检测到手动操作：|检测到疑似|强制重识手牌|自动和牌已开启且全量重识|自动拔北超时未生效|默听摸北)/.test(text)||/恢复|重建|已修复局面历史顺序|异常|中断|未生效|失效|尚未确认|漏读|已降低搜索预算|请求动作已被替代|静默挂机/.test(text))return 'recovery';
+ if(/^(?:鸣牌未执行：|已纠正|鸣牌组合已纠正|未识别到目标按钮|检测到手动操作：|检测到疑似|强制重识手牌|自动和牌已开启且全量重识|自动拔北超时未生效|默听摸北|提示：当前未连接电源)/.test(text)||/恢复|重建|已修复局面历史顺序|异常|中断|未生效|失效|尚未确认|漏读|已降低搜索预算|请求动作已被替代|静默挂机/.test(text))return 'recovery';
  return null;
 }
 export class TerminalLog{
@@ -484,8 +520,15 @@ export class TerminalLog{
    this.line(callWaitNotice(event));
    return;
   }
+  const key=`${event.discard.seat}:${event.discard.river_index}`;
+  if(this.discardRefs?.has(key)){
+   this.line(callWaitNotice(event));
+   return;
+  }
   this.callWaitNotices??=new Map();
-  this.callWaitNotices.set(`${event.discard.seat}:${event.discard.river_index}`,event);
+  const list=this.callWaitNotices.get(key)??[];
+  list.push(event);
+  this.callWaitNotices.set(key,list);
  }
  discardLine(event,index,force=false){
   const seat=event.state?.split(/\s+/)[1],key=`${seat}:${index}`;
@@ -494,8 +537,11 @@ export class TerminalLog{
   force||=this.buttonNotice?.key===key&&this.buttonNotice?.state===event.state&&!this.buttonNotice.printed;
   const name=eventName(display),printed=force||this.lastLine!==name;const time=this.line(name,force,this.seatActionScope(seat));if(index>=0)this.discardRefs.set(key,{time:printed?time:null,state:event.state});
   if(this.buttonNotice?.key===key)this.printButtonNotice();
-  const notice=this.callWaitNotices?.get(key);
-  if(notice){this.line(callWaitNotice(notice));this.callWaitNotices.delete(key);}
+  const notices=this.callWaitNotices?.get(key);
+  if(notices?.length){
+   for(const notice of notices)this.line(callWaitNotice(notice));
+   this.callWaitNotices.delete(key);
+  }
  }
  updateDiscardModes(frame,force=false){
   const r=frame?.round,key=JSON.stringify([r?.wind,r?.hand_number?.value,r?.counters?.honba,r?.seat_identity?.seats]);
@@ -549,14 +595,14 @@ export class TerminalLog{
   const roundKey=JSON.stringify([history.wind,history.handIndex,history.honba,history.seat]);
   // Start at the engine's zero reference; missing diagnostics must not erase
   // the last comparable decision within this hand.
-  if(this.offRound!==roundKey){this.offRound=roundKey;this.previousOff=0;}
-  const off=d.metrics?.off;
-  const offDelta=Number.isFinite(off)&&Number.isFinite(this.previousOff)?off-this.previousOff:null;
-  if(Number.isFinite(off))this.previousOff=off;
+  if(this.valueRound!==roundKey){this.valueRound=roundKey;this.previousValue=0;}
+  const value=d.metrics?.value;
+  const valueDelta=Number.isFinite(value)&&Number.isFinite(this.previousValue)?value-this.previousValue:null;
+  if(Number.isFinite(value))this.previousValue=value;
   if(suppress)return;
   const isOpen=!!(frame?.own_melds?.complete&&frame.own_melds.groups?.some(m=>m.kind!=='ANGANG'));
   const reasons=firstOpenReasonsText(d,{isOpen});
-  const text=metricsText({...d.metrics,offDelta},d.telemetry);
+  const text=metricsText({...d.metrics,valueDelta},d.telemetry);
   const suffix=[reasons,text].filter(Boolean).join('；');
   this.rememberAction(d,`决策 ${action}${suffix?'；'+suffix:''}`);
   this.waitPlan=discard?{frame,history,request,action:d.output.response}:null;
@@ -564,7 +610,7 @@ export class TerminalLog{
   if(process.env.MAJSOUL_UI_TELEMETRY==='1'){
    let uiWaits=null;
    if(discard&&frame){try{const w=discardWaits(frame,history,d.output.response,request);if(Array.isArray(w))uiWaits=w;}catch{}}
-   const thought=buildLiveThoughtPayload({decision:d,frame,request,offDelta,waits:uiWaits,sanma:GAME.sanma});
+   const thought=buildLiveThoughtPayload({decision:d,frame,request,offDelta:valueDelta,waits:uiWaits,sanma:GAME.sanma});
    emitUiEvent('decision_rich',{thought});
   }
  }
@@ -650,7 +696,7 @@ export class TerminalLog{
    const rawKongs=f?.own_melds?.groups?.filter(g=>['GANG','ANGANG','BUGANG'].includes(g.kind)).length;
    const kongs=Number.isInteger(rawKongs)?Math.max(0,rawKongs-kongOffset):rawKongs;
    const rawKita=f?.kita?.self?.count;
-   const kita=Number.isInteger(rawKita)?Math.max(0,rawKita-kitaOffset):rawKita;
+   const kita=Number.isInteger(rawKita)?Math.max(0,rawKita-kitaOffset):0;
    const key=JSON.stringify([riverLen,kongs,...(GAME.sanma?[kita]:[]),seat]);
    if(this.printedDraws.has(key))return;
    this.printedDraws.add(key);
@@ -731,10 +777,10 @@ export class TerminalLog{
   }
   else if(e.kind==='post_call_discard_decision'){
    this.updateDiscardModes(this.scoreFrame,true);
-   const off=e.metrics?.off;
-   const offDelta=Number.isFinite(off)&&Number.isFinite(this.previousOff)?off-this.previousOff:null;
-   if(Number.isFinite(off))this.previousOff=off;
-   const text=metricsText({...e.metrics,offDelta},e.telemetry);
+   const value=e.metrics?.value;
+   const valueDelta=Number.isFinite(value)&&Number.isFinite(this.previousValue)?value-this.previousValue:null;
+   if(Number.isFinite(value))this.previousValue=value;
+   const text=metricsText({...e.metrics,valueDelta},e.telemetry);
    this.rememberAction({input:{call_search:{id:e.decisionId}},output:{response:e.action}},'决策 '+actionName(e.action)+(text?'；'+text:''),'discard');
    this.waitPlan={action:e.action,waits:e.waits,frame:this.scoreFrame,history:this.waitHistory};
    if(process.env.MAJSOUL_UI_TELEMETRY==='1'){
@@ -745,7 +791,7 @@ export class TerminalLog{
      telemetry:e.telemetry,
      visibleHand:this.scoreFrame?.hand?.tiles?.map(t=>t.tile)??[],
     };
-    emitUiEvent('decision_rich',{thought:buildLiveThoughtPayload({decision:synthetic,frame:this.scoreFrame,offDelta,waits:e.waits,sanma:GAME.sanma})});
+    emitUiEvent('decision_rich',{thought:buildLiveThoughtPayload({decision:synthetic,frame:this.scoreFrame,offDelta:valueDelta,waits:e.waits,sanma:GAME.sanma})});
    }
   }
   else if(['input','staged_input'].includes(e.kind))this.line(`操作已发送；识别 ${ms(e.recognitionMs)} / 决策 ${ms(e.decisionMs)}${searchSummary(e.telemetry,e.action)} / 操作 ${ms(e.operationMs)} / 总计 ${ms(e.totalMs)}`,false,this.kongDecisionLog?'kong':null);

@@ -95,6 +95,51 @@ def ranking_scores_visible(image,players):
    if hits==2:return True
  return False
 
+WIN_BADGE=(1250,100,1367,215)
+WIN_BADGE_SCORE=.72
+WIN_BADGE_MARGIN=.20
+
+@lru_cache(1)
+def _win_badge_templates():
+ result={}
+ for kind,filename in (('ron','pg_he.png'),('tsumo','pg_zimo.png')):
+  im=cv2.imread(str(ROOT/'static-assets/extracted/controls'/filename),cv2.IMREAD_UNCHANGED)
+  if im is None or im.ndim!=3 or im.shape[2]<4:continue
+  bgr=im[:,:,:3]
+  mask=(im[:,:,3]>128).astype(np.uint8)*255
+  variants=[]
+  for s in (.68,.71):
+   tw,th=max(8,int(round(bgr.shape[1]*s))),max(8,int(round(bgr.shape[0]*s)))
+   variants.append((
+    cv2.resize(bgr,(tw,th),interpolation=cv2.INTER_AREA),
+    cv2.resize(mask,(tw,th),interpolation=cv2.INTER_NEAREST),
+   ))
+  result[kind]=variants
+ return result
+
+def read_win_badge(image):
+ """Detect the top-right 和 / 自摸 sakura badge on a win settlement screen."""
+ tpls=_win_badge_templates()
+ if len(tpls)<2:return None,0.0
+ roi=crop_native(image,WIN_BADGE)
+ if not roi.size:return None,0.0
+ rw,rh=WIN_BADGE[2]-WIN_BADGE[0],WIN_BADGE[3]-WIN_BADGE[1]
+ canon=cv2.resize(roi,(rw,rh),interpolation=cv2.INTER_AREA)
+ scores={}
+ for kind,variants in tpls.items():
+  best=-1.0
+  for tb,tm in variants:
+   res=cv2.matchTemplate(canon,tb,cv2.TM_CCOEFF_NORMED,mask=tm)
+   _,mx,_,_=cv2.minMaxLoc(res)
+   if np.isfinite(mx) and mx>best:best=float(mx)
+  scores[kind]=best
+ ranked=sorted(scores.items(),key=lambda kv:kv[1],reverse=True)
+ best_kind,best_score=ranked[0]
+ second_score=ranked[1][1]
+ if best_score>=WIN_BADGE_SCORE and best_score-second_score>=WIN_BADGE_MARGIN:
+  return best_kind,round(best_score,4)
+ return None,0.0
+
 def read_result_page(image,players=4,*,confirm=None,nickname=None,include_yaku=True):
  if (confirm_error(image) if confirm is None else confirm)<BUTTON_ERROR:
   page=read_rank_result(image,players,nickname)
@@ -106,4 +151,7 @@ def read_result_page(image,players=4,*,confirm=None,nickname=None,include_yaku=T
   # capture that later frame before paying the cost of yaku OCR.
   suffix=read_yaku(image,totals) if include_yaku and totals['complete'] else ''
   return {'kind':'own-win-settlement','nameScore':confidence,**totals,'yakuSuffix':suffix}
+ win_type,badge_score=read_win_badge(image)
+ if win_type:
+  return {'kind':'other-win-settlement','winType':win_type,'badgeScore':badge_score}
  return None

@@ -5,11 +5,11 @@ import {dirname,join} from 'node:path';
 import {GAME} from './game-rules.mjs';
 import {focusGame} from './focus-game.mjs';
 import {deliverModalText} from './modal-text-results.mjs';
+import {resolveDefaultPython} from './platform-paths.mjs';
 import {setTimeout as delay} from 'node:timers/promises';
-import {DEFAULT_PYTHON} from './runtime-paths.mjs';
 const ROOT=dirname(fileURLToPath(import.meta.url));
 export class NativeCapture {
- constructor(window,{python=DEFAULT_PYTHON,transientPath=null,saveAllScreenshots=false}={}){
+ constructor(window,{python=resolveDefaultPython(),transientPath=null,saveAllScreenshots=false}={}){
   if(!window?.id||!['雀魂麻將','雀魂麻将'].includes(window.title))throw Error('Previously selected game window required');
   this.transientPath=transientPath;
   this.saveAllScreenshots=saveAllScreenshots;
@@ -66,6 +66,10 @@ export class NativeCapture {
   }
   this.captureCount++;
   this.last=result;
+  const clientWidth=Number.isInteger(result.width)&&result.width>2?result.width-2:this.window.clientWidth;
+  const clientHeight=Number.isInteger(result.height)&&result.height>32?result.height-32:this.window.clientHeight;
+  const foreground=typeof result.windowForeground==='boolean'?result.windowForeground:this.window.foreground;
+  this.window={...this.window,clientWidth,clientHeight,foreground};
   return {window:this.window,screenshots:[{id,width:result.width,height:result.height,path:result.path}],captureEvidence:result};
  }
  close(){

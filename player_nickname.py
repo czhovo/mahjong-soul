@@ -96,14 +96,15 @@ class Nickname:
         fn=self._ocr_fn if self._ocr_fn is not None else recognize_nickname_text
         return fn(mask)
     def _update_text(self,mask,source):
+        # Never overwrite a verified lobby account name from a table-side nameplate.
+        if source=='table' and self.text_source=='lobby' and self.text:return False
+        if source=='table' and self.text is not None and mask.shape[0]<12:return False
         text,score=self._ocr(mask)
         if not text:return False
-        # Lobby nameplate has larger font than table nameplate; prefer lobby unless table is the only/much stronger source.
         prefer=(
             self.text is None
             or source=='lobby'
-            or self.text_source!='lobby'
-            or score>self.text_score+0.12
+            or (self.text_source!='lobby' and score>self.text_score)
         )
         if prefer:
             changed=text!=self.text
@@ -123,16 +124,27 @@ class Nickname:
             if self.text is None:
                 return self._update_text(m,source)
             return False
-        # A new lobby account supersedes the previous table identity.
+        # Only a new lobby observation can supersede the previous account identity.
         if source=='lobby':
             self.table_checked=False;self.refs.pop('table',None);self.candidates.pop('table',None)
             self.text=None;self.text_source=None;self.text_score=0.0
-        elif 'lobby' in self.refs and similarity(self.refs['lobby'],m)<.75:
-            self.refs.pop('lobby')
-            if self.text_source=='lobby':
-                self.text=None;self.text_source=None;self.text_score=0.0
-        self.refs[source]=m
-        self._update_text(m,source)
+            self.refs['lobby']=m
+            self._update_text(m,'lobby')
+            return True
+        # source == 'table': never pop/clear a verified lobby template or account name.
+        if 'lobby' in self.refs:
+            if similarity(self.refs['lobby'],m)<.75:
+                return False
+            self.refs['table']=m
+            if self.text is None:
+                self._update_text(m,'table')
+            return True
+        old_table=self.refs.get('table')
+        if old_table is not None:
+            if (m.shape[0]<12 and old_table.shape[0]>=12) or m.shape[0]<old_table.shape[0]*.75:
+                return False
+        self.refs['table']=m
+        self._update_text(m,'table')
         return True
     def score(self,image,box,kind):
         if not self.refs:return 0.

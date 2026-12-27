@@ -27,7 +27,7 @@ REGIONS = {
 # Fixed 1D scanlines in calibrated 1368x800 layout coords, ordered ANCHOR END (slot 0) -> DRAW END.
 SCAN_LINES = {
     'opposite': ((955.0, 62.0), (445.0, 62.0), (0.0, 1.0), 6),
-    'left': ((276.4, 96.0), (145.8, 520.0), (1.0, 0.0), 4),
+    'left': ((260.0, 96.0), (140.0, 520.0), (1.0, 0.0), 4),
     'right': ((1252.0, 610.0), (1131.4, 130.0), (1.0, 0.0), 4),
 }
 
@@ -240,6 +240,8 @@ class DiscardMotion:
                     'gap_clear_streak': 0,
                     'gap_slot': None,
                     'gap_streak': 0,
+                    'max_gap_streak': 0,
+                    'req_gap_streak': 2,
                     'tsumo_streak': 0,
                     'last_tedashi_at': -1e12,
                     'last_tsumogiri_at': -1e12,
@@ -286,6 +288,8 @@ class DiscardMotion:
                                     gap_clear_streak=0,
                                     gap_slot=None,
                                     gap_streak=0,
+                                    max_gap_streak=0,
+                                    req_gap_streak=2,
                                     tsumo_streak=0,
                                     last_intact_at=at,
                                 )
@@ -328,13 +332,19 @@ class DiscardMotion:
                 if st['draw_at'] is None or (at - st['draw_at']) > 60000:
                     st['draw_at'] = at
                     st['draw_had_gap'] = False
+                    st['max_gap_streak'] = 0
+                    st['req_gap_streak'] = 2
                 st['tsumo_streak'] = 0
 
             # Evaluate occupancy drop on the N fixed original hand slots (0..N-1).
             dropped = []
             for k in range(n):
                 bval = base_occ[k] if base_occ is not None and k < len(base_occ) else 0.70
-                if occ[k] <= 0.18 or (bval - occ[k] >= 0.32 and occ[k] <= 0.65):
+                if position == 'left' and k in (0, 1):
+                    # Far-end left slots are smallest in perspective; require a deeper drop.
+                    if occ[k] <= 0.15 or (bval - occ[k] >= 0.40 and occ[k] <= 0.55):
+                        dropped.append(k)
+                elif occ[k] <= 0.18 or (bval - occ[k] >= 0.32 and occ[k] <= 0.65):
                     dropped.append(k)
 
             # ARM / HAND OCCLUSION GUARD: >=2 original slots dropped -> occluded frame, discard completely!
@@ -362,7 +372,12 @@ class DiscardMotion:
                 else:
                     st['gap_slot'] = slot
                     st['gap_streak'] = 1
-                if st['gap_streak'] >= 2:
+                req_gap_streak = 3 if (position == 'left' and slot in (0, 1)) else 2
+                if st['gap_streak'] > st['max_gap_streak']:
+                    st['max_gap_streak'] = st['gap_streak']
+                if req_gap_streak > st['req_gap_streak']:
+                    st['req_gap_streak'] = req_gap_streak
+                if st['gap_streak'] >= req_gap_streak:
                     if st['draw_at'] is not None:
                         st['draw_had_gap'] = True
                     if not st['gap_active'] and (at - st['last_tedashi_at']) >= 900:
@@ -386,9 +401,10 @@ class DiscardMotion:
                 st['gap_active'] = False
 
             # Explicit tsumogiri: draw slot N returned to empty while all N original slots stayed intact
-            # for >=2 consecutive frames and no slot vacancy occurred during this draw cycle.
+            # for >=2 consecutive frames and NO slot vacancy (not even sub-threshold gray-zone) occurred.
             if not has_draw and draw_occ <= 0.18 and st['draw_at'] is not None:
-                if not st['draw_had_gap']:
+                in_gray_zone = (not st['draw_had_gap']) and (0 < st['max_gap_streak'] < st['req_gap_streak'])
+                if not st['draw_had_gap'] and not in_gray_zone:
                     st['tsumo_streak'] += 1
                     if st['tsumo_streak'] >= 2:
                         if (at - st['last_tedashi_at']) >= 900 and (at - st['last_tsumogiri_at']) >= 900:
@@ -396,10 +412,15 @@ class DiscardMotion:
                             st['last_tsumogiri_at'] = at
                         st['draw_at'] = None
                         st['draw_had_gap'] = False
+                        st['max_gap_streak'] = 0
+                        st['req_gap_streak'] = 2
                         st['tsumo_streak'] = 0
                 else:
+                    # Either tedashi already emitted or gray-zone vacancy seen: never mislabel as tsumogiri.
                     st['draw_at'] = None
                     st['draw_had_gap'] = False
+                    st['max_gap_streak'] = 0
+                    st['req_gap_streak'] = 2
                     st['tsumo_streak'] = 0
 
             # Gentle baseline EMA when completely intact and not occluded.

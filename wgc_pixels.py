@@ -2,6 +2,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 from pathlib import Path
+import time
 from PIL import Image
 
 
@@ -15,6 +16,10 @@ def calibrated_window(image, client):
 
 
 class WgcPixels:
+    TRANSIENT_ERRORS=('window resized','pixel buffer too small')
+    MAX_TRANSIENT_RETRIES=8
+    RETRY_DELAY_S=0.02
+
     def __init__(self, library=None):
         path=Path(library) if library else Path(__file__).parent/'runtime/wgc/wgc-capture.dll'
         if not path.is_file():
@@ -39,21 +44,26 @@ class WgcPixels:
             self.handle=self.lib.wgc_open(hwnd)
             if not self.handle:raise self.error()
             self.hwnd=hwnd
-        rect=w.RECT()
-        if not self.user.GetClientRect(hwnd,c.byref(rect)):raise c.WinError(c.get_last_error())
-        capacity=(rect.right+128)*(rect.bottom+256)*4
-        if capacity<=0 or capacity>192000000:raise ValueError('Unsupported WGC frame size')
-        if self.capacity<capacity:
-            self.buffer=c.create_string_buffer(capacity);self.capacity=capacity
-        fields=[c.c_int() for _ in range(6)];stamp=c.c_longlong()
-        if not self.lib.wgc_grab(self.handle,self.buffer,self.capacity,*[c.byref(v) for v in fields],c.byref(stamp),2500):
+        for attempt in range(self.MAX_TRANSIENT_RETRIES):
+            rect=w.RECT()
+            if not self.user.GetClientRect(hwnd,c.byref(rect)):raise c.WinError(c.get_last_error())
+            capacity=(rect.right+128)*(rect.bottom+256)*4
+            if capacity<=0 or capacity>192000000:raise ValueError('Unsupported WGC frame size')
+            if self.capacity<capacity:
+                self.buffer=c.create_string_buffer(capacity);self.capacity=capacity
+            fields=[c.c_int() for _ in range(6)];stamp=c.c_longlong()
+            if self.lib.wgc_grab(self.handle,self.buffer,self.capacity,*[c.byref(v) for v in fields],c.byref(stamp),2500):
+                width,height,x,y,cw,ch=[v.value for v in fields]
+                image=Image.frombuffer('RGB',(width,height),memoryview(self.buffer)[:width*height*4],'raw','BGRX',0,1)
+                self.source_timestamp=stamp.value
+                return calibrated_window(image,(x,y,cw,ch))
             err=self.error()
+            msg=str(err).lower()
+            if any(token in msg for token in self.TRANSIENT_ERRORS) and attempt+1<self.MAX_TRANSIENT_RETRIES:
+                time.sleep(self.RETRY_DELAY_S)
+                continue
             self.close()
             raise err
-        width,height,x,y,cw,ch=[v.value for v in fields]
-        image=Image.frombuffer('RGB',(width,height),memoryview(self.buffer)[:width*height*4],'raw','BGRX',0,1)
-        self.source_timestamp=stamp.value
-        return calibrated_window(image,(x,y,cw,ch))
 
     def close(self):
         if self.handle:self.lib.wgc_close(self.handle)

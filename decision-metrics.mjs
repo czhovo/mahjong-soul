@@ -4,7 +4,7 @@
 export function decisionMetrics(stderr,response,input,original=response){
  const [kind,tile]=response.trim().split(/\s+/);
  const matchesAction=action=>action===response.trim()||(['CHI','PENG'].includes(kind)&&response.trim().split(/\s+/).length===4&&typeof action==='string'&&action.startsWith(response.trim()+' '));
- const metrics={value:null,off:null,pRon:null,pWin:null,basis:'未听流局基准评分'};
+ const metrics={value:null,off:null,pRon:null,pWin:null,foldProbability:null,evasiveDefense:false,basis:'未听流局基准评分'};
  // Modern engines identify the final root action explicitly, after nested
  // kong searches, parallel layers and policy overrides. Use this authoritative
  // row instead of legacy heuristics intended for engines without final traces.
@@ -22,6 +22,15 @@ export function decisionMetrics(stderr,response,input,original=response){
    metrics.off=Number.isFinite(row.off)?row.off:null;
    metrics.pWin=probability(row.win);
    metrics.pRon=probability(row.current_p_ron);
+   metrics.foldProbability=probability(row.fold_probability);
+   const readShanten=c=>Number.isInteger(c?.sh)?c.sh:(Number.isInteger(c?.shanten)?c.shanten:null);
+   const selW=metrics.pWin,selR=metrics.pRon,selSh=readShanten(row);
+   if(selW!==null&&selR!==null&&Array.isArray(retained.candidates)){
+    metrics.evasiveDefense=retained.candidates.some(c=>{
+     const cw=probability(c?.win),cr=probability(c?.current_p_ron),csh=readShanten(c);
+     return cr!==null&&cr>selR+0.005&&cw!==null&&((selSh!==null&&csh!==null&&csh<selSh&&cw>selW+0.005)||cw>=Math.max(selW*1.35,selW+0.008));
+    });
+   }
   }
   return metrics;
  }
@@ -85,17 +94,32 @@ function readDiagnostics(metrics,row){
  }
 }
 const yakumanNames={kokushi:'国士无双',kokushi_13:'国士无双十三面',suuankou:'四暗刻',suuankou_tanki:'四暗刻单骑',daisangen:'大三元',shousuushii:'小四喜',daisuushii:'大四喜',tsuuiisou:'字一色',chinroutou:'清老头',ryuuiisou:'绿一色',chuuren:'九莲宝灯',junsei_chuuren:'纯正九莲宝灯',suukantsu:'四杠子'};
+export function isDefenseRoute(m,telemetry){
+ if(m?.policy==='nagashi')return false;
+ const foldProb=probability(m?.foldProbability)??probability(telemetry?.selected_fold_probability);
+ const pWin=Number.isFinite(m?.pWin)?m.pWin:null;
+ return Boolean(
+  m?.policy==='defense'||
+  (foldProb!==null&&foldProb>0.50&&(pWin===null||pWin<0.002))||
+  (foldProb!==null&&foldProb>0.50&&m?.evasiveDefense===true)||
+  (telemetry?.selected_fold_on_miss===true&&(pWin===null||pWin<0.01))
+ );
+}
 export function metricsText(m,telemetry){
  const parts=[];
- if(Number.isFinite(m?.offDelta))parts.push(`预期价值提升：${m.offDelta>=0?'+':''}${m.offDelta.toFixed(1)}`);
- if(m?.policy==='defense')parts.push('防守路线无和牌率估计');
- else if(m?.policy==='nagashi')parts.push('流局满贯路线无和牌率估计');
- else if(Number.isFinite(m?.pWin))parts.push(`和牌率：${(100*m.pWin).toFixed(2)}%`);
+ const delta=Number.isFinite(m?.valueDelta)?m.valueDelta:m?.offDelta;
+ if(Number.isFinite(delta))parts.push(`预期价值提升：${delta>=0?'+':''}${delta.toFixed(1)}`);
+ const pWin=Number.isFinite(m?.pWin)?m.pWin:null;
+ if(m?.policy==='nagashi')parts.push('流局满贯路线');
+ else if(isDefenseRoute(m,telemetry))parts.push('防守路线');
+ else if(pWin!==null)parts.push(`和牌率：${(100*pWin).toFixed(2)}%`);
  if(Number.isFinite(m?.pRon))parts.push(`放铳率：${(100*m.pRon).toFixed(2)}%`);
  if(telemetry?.selected_yakuman_preference===true&&telemetry.selected_yakuman_names?.length)
   parts.push('役满机会：'+telemetry.selected_yakuman_names.map(name=>yakumanNames[name]??name).join('、'));
  return parts.join('；');
 }
+
+export const OPPONENT_KOKUSHI_NORTH_RON_THRESHOLD = 0.005;
 
 // Parse rich hidden engine diagnostics from stderr (opponent tenpai probabilities,
 // expected payouts, fold/noten references, candidate ukeire, forecast deal-in, etc.)
@@ -103,6 +127,10 @@ export function metricsText(m,telemetry){
 export function parseEngineInsights(stderr, response = '', original = response) {
   const opponents = {};
   const candidateUke = {};
+  const kokushiSeats = {};
+  let maxKokushiPursuit = null;
+  let maxKokushiJointReady = null;
+  let maxKokushiNorthRon = null;
   let foldReference = null;
   let notenDrawValue = null;
   let readyReward = null;
@@ -144,6 +172,16 @@ export function parseEngineInsights(stderr, response = '', original = response) 
     if (typeof q.action === 'string' && Number.isInteger(q.uke)) {
       candidateUke[q.action] = q.uke;
     }
+    if (Number.isInteger(q.kokushi_model)) {
+      const seat = q.kokushi_model;
+      const pursuit = probability(q.pursuit);
+      const jointReady = probability(q.joint_ready);
+      const northRon = Array.isArray(q.ron_probability) ? probability(q.ron_probability[30]) : null;
+      kokushiSeats[seat] = {seat, pursuit, jointReady, northRon};
+      if (pursuit !== null && (maxKokushiPursuit === null || pursuit > maxKokushiPursuit)) maxKokushiPursuit = pursuit;
+      if (jointReady !== null && (maxKokushiJointReady === null || jointReady > maxKokushiJointReady)) maxKokushiJointReady = jointReady;
+      if (northRon !== null && (maxKokushiNorthRon === null || northRon > maxKokushiNorthRon)) maxKokushiNorthRon = northRon;
+    }
     if (q.retention_decision === true && (q.final_action === original || (original === response && matchesAction(q.final_action)))) {
       retained = q;
     }
@@ -180,5 +218,12 @@ export function parseEngineInsights(stderr, response = '', original = response) 
     winAfterRisk,
     winCompletionUtility,
     candidateUke,
+    opponentKokushi: {
+      threat: maxKokushiNorthRon !== null && maxKokushiNorthRon >= OPPONENT_KOKUSHI_NORTH_RON_THRESHOLD,
+      maxPursuit: maxKokushiPursuit,
+      maxJointReady: maxKokushiJointReady,
+      maxNorthRon: maxKokushiNorthRon,
+      seats: kokushiSeats,
+    },
   };
 }

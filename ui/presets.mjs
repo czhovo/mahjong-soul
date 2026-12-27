@@ -21,46 +21,62 @@ export const BUILTIN_PRESETS = Object.freeze([
     name: '四麻 · 等待进局',
     description: '启动自检后仅等待进入对局，适合手动选房或友人场',
     builtin: true,
-    options: {players: 4, room: null, fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+    options: {players: 4, scheduledWinds: 1, room: null, fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
   },
   {
     id: 'builtin-yonma-gold',
-    name: '四麻 · 金之间自动开局',
-    description: '启动自检完成后自动进入段位场金之间，支持续战',
+    name: '四麻 · 金之间东风',
+    description: '启动自检完成后自动进入段位场金之间四人东，支持续战',
     builtin: true,
-    options: {players: 4, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+    options: {players: 4, scheduledWinds: 1, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+  },
+  {
+    id: 'builtin-yonma-gold-south',
+    name: '四麻 · 金之间半庄',
+    description: '启动自检完成后自动进入段位场金之间四人南，支持续战',
+    builtin: true,
+    options: {players: 4, scheduledWinds: 2, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
   },
   {
     id: 'builtin-yonma-jade-short',
     name: '四麻 · 玉之间短预算',
-    description: '自动开玉之间并使用短预算档位（-l：3p5 → 2p2）',
+    description: '自动开玉之间四人东并使用短预算档位（-l：3p5 → 2p2）',
     builtin: true,
-    options: {players: 4, room: 'jade', fastStart: false, shortOnly: true, saveAllScreenshots: false, naku: false, configPath: ''},
+    options: {players: 4, scheduledWinds: 1, room: 'jade', fastStart: false, shortOnly: true, saveAllScreenshots: false, naku: false, configPath: ''},
   },
   {
     id: 'builtin-sanma-gold',
-    name: '三麻 · 金之间（听元）',
-    description: '三人场自动开局金之间，启动后检验三麻标定与拔北',
+    name: '三麻 · 金之间东风（听元）',
+    description: '三人场自动开局金之间三人东，启动后检验三麻标定与拔北',
     builtin: true,
-    options: {players: 3, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+    options: {players: 3, scheduledWinds: 1, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+  },
+  {
+    id: 'builtin-sanma-gold-south',
+    name: '三麻 · 金之间半庄（听元）',
+    description: '三人场自动开局金之间三人南，启动后检验三麻标定与拔北',
+    builtin: true,
+    options: {players: 3, scheduledWinds: 2, room: 'gold', fastStart: false, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
   },
   {
     id: 'builtin-fast-takeover',
     name: '紧急接管模式 (-f)',
     description: '跳过启动自检与初始开局流程，立即接管当前对局',
     builtin: true,
-    options: {players: 4, room: null, fastStart: true, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
+    options: {players: 4, scheduledWinds: 1, room: null, fastStart: true, shortOnly: false, saveAllScreenshots: false, naku: false, configPath: ''},
   },
 ]);
 
 export function normalizeLaunchOptions(input = {}) {
   const players = Number(input.players) === 3 ? 3 : 4;
+  const scheduledWinds = Number(input.scheduledWinds) === 2 || input.south === true ? 2 : 1;
   const room = input.room && ROOM_FLAGS[input.room] ? input.room : null;
   const configPath = typeof input.configPath === 'string' ? input.configPath.trim() : '';
   const rawWindowId = Number(input.windowId);
   const windowId = Number.isSafeInteger(rawWindowId) && rawWindowId > 0 ? rawWindowId : null;
   return {
     players,
+    scheduledWinds,
     room,
     fastStart: Boolean(input.fastStart),
     shortOnly: Boolean(input.shortOnly),
@@ -74,6 +90,7 @@ export function normalizeLaunchOptions(input = {}) {
 export function buildResidentArgs(input = {}) {
   const opt = normalizeLaunchOptions(input);
   const args = [opt.players === 3 ? '-3' : '-4'];
+  if (opt.scheduledWinds === 2) args.push('-h');
   if (opt.configPath) {
     if (!isAbsolute(opt.configPath)) {
       throw new Error('配置文件路径必须是绝对路径');

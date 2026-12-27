@@ -32,6 +32,59 @@ function observedRemaining(frame){
  if(!rem)return null;
  return rem.estimated?rem.observedValue:rem.value;
 }
+function totalRiverTiles(frame){
+ return GAME.positions.reduce((s,p)=>s+(frame?.rivers?.[p]?.tiles?.length??0),0);
+}
+function plausibleWallFloor(frame){
+ const rivers=totalRiverTiles(frame);
+ // Even with max 4 kongs (+4 draws) + 4 kitas in sanma (+4 draws) + active draw,
+ // remaining wall cannot legitimately fall far below initialWall - rivers - margin.
+ return Math.max(0,GAME.initialWall-rivers-(GAME.sanma?14:10));
+}
+function isWallGlitchDrop(prevWall,nextWall,riversDelta){
+ if(!Number.isInteger(prevWall)||!Number.isInteger(nextWall)||nextWall>=prevWall)return false;
+ return (prevWall-nextWall)>Math.max(8,Math.max(0,riversDelta??0)+8);
+}
+function isImplausibleLowWall(frame,wall){
+ if(!Number.isInteger(wall))return false;
+ const rivers=totalRiverTiles(frame);
+ const anyComplete=GAME.positions.some(p=>frame?.rivers?.[p]?.complete);
+ if(!anyComplete&&rivers===0)return false;
+ return wall<plausibleWallFloor(frame)-6;
+}
+// Guard reset/public baselines against transient single-digit OCR drops caused by
+// ron/riichi overlays masking one digit of the 2-digit remaining wall (e.g. 41 -> 4).
+export function preserveSaneRemaining(frame,fallbackFrame){
+ if(!frame||!fallbackFrame)return frame;
+ const a=roundIdentity(fallbackFrame),b=roundIdentity(frame);
+ if(!a||!b||JSON.stringify(a)!==JSON.stringify(b))return frame;
+ const prevWall=observedRemaining(fallbackFrame),nextWall=observedRemaining(frame);
+ if(!Number.isInteger(prevWall)||isImplausibleLowWall(fallbackFrame,prevWall))return frame;
+ const riversDelta=totalRiverTiles(frame)-totalRiverTiles(fallbackFrame);
+ const badNext=!Number.isInteger(nextWall)||isWallGlitchDrop(prevWall,nextWall,riversDelta)||isImplausibleLowWall(frame,nextWall);
+ if(!badNext)return frame;
+ return {...frame,round:{...frame.round,remaining:fallbackFrame.round.remaining}};
+}
+function hasReliableWind(frame){
+ const cands=frame?.round?.wind_candidates;
+ if(!Array.isArray(cands)||cands.length<2)return true;
+ const best=cands[0]?.[0],second=cands[1]?.[0];
+ if(!Number.isFinite(best)||!Number.isFinite(second))return true;
+ return best<0.22&&(second-best)>0.06;
+}
+function isLikelyOccludedWindRegression(before,after,frame,sawSettlement){
+ if(sawSettlement||!before||!after||after.wind>=before.wind)return false;
+ const freshOpening=after.wind===0&&after.hand===1&&after.honba===0;
+ if(!freshOpening)return true;
+ // Even on South/West 1 (0 honba), an occluded wind jumping back to East 1 with
+ // unchanged seats and mid-hand wall is an OCR glitch, not a fresh match start.
+ const sameHandAndSeats=before.hand===1&&before.honba===0&&JSON.stringify(before.seats)===JSON.stringify(after.seats);
+ if(sameHandAndSeats){
+  const rem=observedRemaining(frame);
+  if(Number.isInteger(rem)&&rem<GAME.initialWall-GAME.players-1)return true;
+ }
+ return false;
+}
 function multisetAddedCount(beforeTiles,afterTiles){
  const counts=new Map();
  for(const tile of beforeTiles)counts.set(tile,(counts.get(tile)??0)+1);
@@ -63,7 +116,7 @@ export function isTableAbsent(frame){
 // identity — e.g. abortive draw with lagging/unchanged honba or friendly-room
 // restart into East 1 / 0 honba. Every branch requires an invariant that is
 // impossible within a single continuing hand.
-export function isSameRoundReset(before,after){
+export function isSameRoundReset(before,after,{minSaneWallBefore=null}={}){
  const a=roundIdentity(before),b=roundIdentity(after);
  if(!a||!b||JSON.stringify(a)!==JSON.stringify(b))return null;
  if(!before?.hand?.complete||!after?.hand?.complete||after.hand.rejected?.length)return null;
@@ -72,21 +125,30 @@ export function isSameRoundReset(before,after){
  const beforeMelds=before.own_melds.groups?.length??0;
  const afterMelds=after.own_melds.groups?.length??0;
  if(afterMelds<beforeMelds)return 'own_melds_shrank';
- const wallBefore=observedRemaining(before),wallAfter=observedRemaining(after);
- const wallIncreased=Number.isInteger(wallBefore)&&Number.isInteger(wallAfter)&&wallAfter>wallBefore;
+ let wallBefore=observedRemaining(before);
+ const wallAfter=observedRemaining(after);
+ // Reject or repair a poisoned single-digit OCR drop in `before` (e.g. 41 -> 4 -> 41).
+ if(Number.isInteger(minSaneWallBefore)&&(!Number.isInteger(wallBefore)||minSaneWallBefore-wallBefore>=8)){
+  wallBefore=minSaneWallBefore;
+ }
+ const beforeWallGlitched=Number.isInteger(wallBefore)&&isImplausibleLowWall(before,wallBefore);
+ const wallIncreased=!beforeWallGlitched&&Number.isInteger(wallBefore)&&Number.isInteger(wallAfter)&&wallAfter>wallBefore;
  const wallJumpedUp=wallIncreased&&(wallAfter-wallBefore>=4||wallAfter>=GAME.initialWall-4);
+ const nearFreshWall=Number.isInteger(wallAfter)&&wallAfter>=GAME.initialWall-GAME.players*2-2;
  const selfBefore=before.rivers?.self?.tiles?.length??0;
  const selfAfter=after.rivers?.self?.tiles?.length??0;
  const allRiversComplete=GAME.positions.every(p=>before.rivers?.[p]?.complete&&after.rivers?.[p]?.complete);
- const totalRiversBefore=GAME.positions.reduce((s,p)=>s+(before.rivers?.[p]?.tiles?.length??0),0);
- const totalRiversAfter=GAME.positions.reduce((s,p)=>s+(after.rivers?.[p]?.tiles?.length??0),0);
- if(wallJumpedUp&&((selfBefore>=1&&selfAfter===0&&after.rivers?.self?.complete)||
-    (allRiversComplete&&totalRiversBefore>=2&&totalRiversAfter<totalRiversBefore))){
-  return 'wall_and_rivers_reset';
- }
+ const totalRiversBefore=totalRiverTiles(before);
+ const totalRiversAfter=totalRiverTiles(after);
  const beforeHand=before.hand.tiles.map(t=>t.tile),afterHand=after.hand.tiles.map(t=>t.tile);
  const newTiles=multisetAddedCount(beforeHand,afterHand);
- if(wallJumpedUp&&afterMelds===0&&newTiles>=4)return 'wall_reset_and_new_hand';
+ const selfRiverReset=selfBefore>=1&&selfAfter===0&&after.rivers?.self?.complete;
+ const allRiversReset=allRiversComplete&&totalRiversBefore>=2&&
+   totalRiversAfter<=GAME.players&&totalRiversBefore-totalRiversAfter>=2;
+ if(wallJumpedUp&&nearFreshWall&&afterMelds===0&&newTiles>=3&&(selfRiverReset||allRiversReset)){
+  return 'wall_and_rivers_reset';
+ }
+ if(wallJumpedUp&&nearFreshWall&&afterMelds===0&&newTiles>=4)return 'wall_reset_and_new_hand';
  const doraChanged=Boolean(before.dora?.complete&&after.dora?.complete&&
    before.dora.tiles?.[0]?.tile&&after.dora.tiles?.[0]?.tile&&
    before.dora.tiles[0].tile!==after.dora.tiles[0].tile);
@@ -127,6 +189,31 @@ export class AbnormalBoundaryTracker {
   this.absent=null;
   this.conflict=null;
   this.sameReset=null;
+  this.lastSaneWall=null;
+  this.lastSaneRivers=null;
+  this.lastSaneRoundKey=null;
+ }
+ _trackSaneWall(frame){
+  const ident=roundIdentity(frame);
+  if(!ident)return;
+  const key=JSON.stringify(ident);
+  if(this.lastSaneRoundKey!==key){
+   this.lastSaneRoundKey=key;
+   this.lastSaneWall=null;
+   this.lastSaneRivers=null;
+  }
+  const wall=observedRemaining(frame);
+  if(!Number.isInteger(wall)||isImplausibleLowWall(frame,wall))return;
+  const rivers=totalRiverTiles(frame);
+  if(this.lastSaneWall===null){
+   this.lastSaneWall=wall;
+   this.lastSaneRivers=rivers;
+   return;
+  }
+  if(wall<this.lastSaneWall&&!isWallGlitchDrop(this.lastSaneWall,wall,rivers-(this.lastSaneRivers??rivers))){
+   this.lastSaneWall=wall;
+   this.lastSaneRivers=rivers;
+  }
  }
  markSettlement(){
   this.sawSettlement=true;
@@ -159,22 +246,30 @@ export class AbnormalBoundaryTracker {
   this.absent=null;
   if(anchorBefore&&conflictingRound(anchorBefore,frame)){
    this.sameReset=null;
+   const before=roundIdentity(anchorBefore),after=roundIdentity(frame);
+   if(!hasReliableWind(frame)||isLikelyOccludedWindRegression(before,after,frame,this.sawSettlement)){
+    this.conflict=null;
+    return null;
+   }
    if(frame.hand?.complete&&!frame.hand.rejected?.length&&frame.own_melds?.complete&&
       !frame.selection?.verified&&!frame.call_choices?.verified){
-    const after=roundIdentity(frame),key=JSON.stringify(after);
+    const key=JSON.stringify(after);
     if(!this.conflict||this.conflict.key!==key)this.conflict={key,frames:1,lastId:id,since:at};
     else if(this.conflict.lastId!==id){this.conflict.frames++;this.conflict.lastId=id;}
     const minFrames=this.sawSettlement?Math.min(2,this.conflictConfirmFrames):this.conflictConfirmFrames;
     const minMs=this.sawSettlement?0:this.conflictConfirmMs;
     if(this.conflict.frames>=minFrames&&at-this.conflict.since>=minMs){
      return {status:'round_boundary',abnormal:true,reason:'unexpected_round_change',
-      before:roundIdentity(anchorBefore),after,frame:frame.id};
+      before,after,frame:frame.id};
     }
    }
    return {status:'waiting_round_frame',frame:frame.id,reason:'confirming_unexpected_round_change'};
   }
   this.conflict=null;
-  const resetReason=resetBaseline?isSameRoundReset(resetBaseline,frame):null;
+  if(anchorBefore)this._trackSaneWall(anchorBefore);
+  if(resetBaseline&&resetBaseline!==anchorBefore)this._trackSaneWall(resetBaseline);
+  const resetReason=resetBaseline?isSameRoundReset(resetBaseline,frame,{minSaneWallBefore:this.lastSaneWall}):null;
+  if(!resetReason)this._trackSaneWall(frame);
   if(resetReason){
    const sig=JSON.stringify(frame.hand.tiles.map(t=>t.tile).sort());
    if(!this.sameReset||this.sameReset.sig!==sig)this.sameReset={sig,frames:1,lastId:id,since:at,reason:resetReason};

@@ -4,6 +4,7 @@ import {depositsConsistent} from './riichi-deposits.mjs';
 import {verifyDiscard} from './discard-verification.mjs';
 import {fillWall} from './wall-estimate.mjs';
 import {canonicalMelds} from './meld-events.mjs';
+import {effectivePrevKitaCount} from './kita-evidence.mjs';
 // Recover a PREFIX of an ordinary cycle after our confirmed discard.
 // Calls, repeated turns, unknown pixels and round transitions
 // are deliberately excluded. Optional tsumogiri is never invented.
@@ -42,7 +43,7 @@ function ordinaryCandidate(decision,before,after){
     if(!old.complete||!next.complete||old.tiles.some((t,i)=>t.tile!==next.tiles[i]?.tile))throw Error('Incomplete or changed river');
     const added=next.tiles.length-old.tiles.length;
     if(![0,1].includes(added)||(ended&&added))throw Error('Not a single ordered cycle prefix');
-    const prev=before.kita?.[position]?.count,now=after.kita?.[position]?.count;
+    const now=after.kita?.[position]?.count,prev=effectivePrevKitaCount(before.kita?.[position],now);
     const north=GAME.sanma&&Number.isInteger(prev)&&Number.isInteger(now)?now-prev:0;
     if(north<0||north>4||north&&ended)throw Error('Unordered opponent extraction');
     const event=state=>({state,validact:null});
@@ -102,7 +103,8 @@ function ordinaryCandidate(decision,before,after){
     // the previous discarder. Carry that draw into the prefix now; otherwise
     // the next frame charges it again and corrupts the next action's anchor.
     const waitingHand=after.hand.tiles.length===13-3*after.own_melds.groups.length;
-    if(seats[b.turn?.position]===seat||(!after.controls?.PASS&&waitingHand))
+    const turnPos=b.turn?.position;
+    if(seats[turnPos]===seat||(turnPos==null&&!after.controls?.PASS&&waitingHand))
       requests.push({state:`3 ${seat} DRAW`,validact:null});
   }
   return {...confirmation,requests,acceptedRiichi,pendingRiichi,scope:'single cycle prefix with independently confirmed riichi deposits; no inferred tsumogiri flags'};

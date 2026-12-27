@@ -117,7 +117,10 @@ export function waitYaku(hand,melds,win,{seat,wind,riichi=false}={}){
 export function waitDetails(frame,history={}){
  if(!frame.hand?.complete||!frame.own_melds?.complete)return null;
  const r=frame.round,number=r?.hand_number?.value;
- if((Number.isInteger(history.handIndex)&&Number.isInteger(number)&&Number.isInteger(r?.wind)&&history.handIndex!==GAME.players*r.wind+number)||(Number.isInteger(history.honba)&&Number.isInteger(r?.counters?.honba)&&history.honba!==r.counters.honba))history={};
+ const windMismatch=Number.isInteger(history.wind)&&Number.isInteger(r?.wind)&&history.wind!==r.wind;
+ const handMismatch=Number.isInteger(history.handIndex)&&Number.isInteger(number)&&Number.isInteger(r?.wind)&&history.handIndex!==number&&history.handIndex!==GAME.players*r.wind+number;
+ const honbaMismatch=Number.isInteger(history.honba)&&Number.isInteger(r?.counters?.honba)&&history.honba!==r.counters.honba;
+ if(windMismatch||handMismatch||honbaMismatch)history={};
  const hand=frame.hand.tiles.map(t=>t.tile),melds=frame.own_melds.groups,waits=shapeWaits(hand,melds);if(waits===null)return null;
  const rivers=frame.rivers??{},self=history.seat??r?.seat_identity?.seats?.self,wind=history.wind??r?.wind;
  const ownDiscards=[...(history.discards??[]),...(rivers.self?.tiles??[]).map(t=>t.tile)].map(norm);
