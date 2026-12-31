@@ -31,6 +31,10 @@ export class TingfengSession {
     this._streamEnabled=!!this.enginePool;
     this.opponentHandConstraints=undefined;
     this._streamHasOpponentConstraints=false;
+    this._streamKokushiRoute=false;
+  }
+  _kokushiRouteActive(){
+    return this.kokushiRoute?.active===true;
   }
   _prefixKey(requests){
     return JSON.stringify((requests??[]).map(r=>{
@@ -91,18 +95,20 @@ export class TingfengSession {
     this._syncedExecutable=exe;
     const cur=this._currentOpponentConstraints();
     this._streamHasOpponentConstraints=!!cur;
+    const kokushiRouteActive=this._kokushiRouteActive();
+    this._streamKokushiRoute=kokushiRouteActive;
     void this.enginePool.syncState(exe,{
       handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
       matchContext:this._normalizedMatchContext(),opponentHandConstraints:cur,
-      ponder,
+      kokushiRoute:kokushiRouteActive,ponder,
     }).catch(()=>{});
   }
   async endStreamHand(reason='hand_end'){
-    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;
+    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;this._streamKokushiRoute=false;
     if(this._streamEnabled)await this.enginePool.handEnd({reason});
   }
   async resetEngineSession({reason='new_hand',clearAll=true}={}){
-    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;
+    this._syncedPrefixJson=null;this._syncedPrefixLen=0;this._streamHasOpponentConstraints=false;this._streamKokushiRoute=false;
     if(this.enginePool)await this.enginePool.resetSession({reason,clearAll});
   }
   async close({force=false}={}){
@@ -129,9 +135,11 @@ export class TingfengSession {
     this.handId=randomUUID();this.streamSeq=1;
     this._syncedPrefixJson=this._prefixKey(this.requests);this._syncedPrefixLen=this.requests.length;this._syncedExecutable=this.executable;
     if(this._streamEnabled){
+      const kokushiRouteActive=this._kokushiRouteActive();
+      this._streamKokushiRoute=kokushiRouteActive;
       void this.enginePool.handStart(this.executable,{
         handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
-        matchContext:this._normalizedMatchContext(),ponder:true,
+        matchContext:this._normalizedMatchContext(),kokushiRoute:kokushiRouteActive,ponder:true,
       }).catch(()=>{});
     }
   }
@@ -151,12 +159,15 @@ export class TingfengSession {
         this.syncStreamState('discard_origin_backfill',{ponder:true});
       }else{
         const latest=this.requests.at(-1);
+        const kokushiRouteActive=this._kokushiRouteActive();
         this.streamSeq++;
         this._syncedPrefixJson=this._prefixKey(this.requests);
         this._syncedPrefixLen=this.requests.length;
+        this._streamKokushiRoute=kokushiRouteActive;
         void this.enginePool.pushEvents(exe,{
           handId:this.handId,seq:this.streamSeq,events:[structuredClone(this._stripDiag(latest))],
-          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
+          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),
+          kokushiRoute:kokushiRouteActive,ponder:true,
         }).catch(()=>{});
       }
     }
@@ -185,12 +196,14 @@ export class TingfengSession {
     this.context=this._normalizedMatchContext(this.context);
     this.handId=randomUUID();this.streamSeq=1;
     if(this._streamEnabled){
+      const kokushiRouteActive=this._kokushiRouteActive();
       this._syncedPrefixJson=this._prefixKey(this.requests);
       this._syncedPrefixLen=this.requests.length;
       this._syncedExecutable=this.executable;
+      this._streamKokushiRoute=kokushiRouteActive;
       void this.enginePool.syncState(this.executable,{
         handId:this.handId,seq:this.streamSeq,requests:this._cleanRequests(this.requests),
-        matchContext:this._normalizedMatchContext(),ponder:true,
+        matchContext:this._normalizedMatchContext(),kokushiRoute:kokushiRouteActive,ponder:true,
       }).catch(()=>{});
     }
   }
@@ -218,12 +231,15 @@ export class TingfengSession {
         this.syncStreamState('discard_origin_backfill',{ponder:true});
       }else{
         const delta=this.requests.slice(prevLen).map(ev=>structuredClone(this._stripDiag(ev)));
+        const kokushiRouteActive=this._kokushiRouteActive();
         this.streamSeq++;
         this._syncedPrefixJson=this._prefixKey(this.requests);
         this._syncedPrefixLen=this.requests.length;
+        this._streamKokushiRoute=kokushiRouteActive;
         void this.enginePool.pushEvents(exe,{
           handId:this.handId,seq:this.streamSeq,events:delta,
-          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
+          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),
+          kokushiRoute:kokushiRouteActive,ponder:true,
         }).catch(()=>{});
       }
     }
@@ -289,8 +305,9 @@ export class TingfengSession {
     }
     assertVisibleHand(nextLedger,visibleHand);
     const selfRiichi=input.requests.some(r=>typeof r?.state==='string'&&r.state.startsWith(`3 ${this.seat} LIZHI `));
-    const manualNorth=this.kokushiRoute?.active===true||(GAME.sanma&&!selfRiichi&&(this.opponentKokushiThreat===true||this.defenseManualNorth===true));
     const policy=decisionPolicy(event,input.match_context,this.seat,this.discardObservation,input.requests,visibleHand,this.kokushiRoute);
+    const kokushiRouteActive=this._kokushiRouteActive();
+    const manualNorth=kokushiRouteActive||(GAME.sanma&&!selfRiichi&&(this.opponentKokushiThreat===true||this.defenseManualNorth===true));
     event=policy.request;
     input.requests[input.requests.length-1]=event;
     input.requests=annotateDiscardRequests(input.requests,this.discardObservation);
@@ -304,6 +321,8 @@ export class TingfengSession {
         }
       }
     }
+    if(kokushiRouteActive)
+      input.kokushi_route=true;
     const activeConstraints=this._currentOpponentConstraints();
     if(activeConstraints)
       input.opponent_hand_constraints=activeConstraints;
@@ -327,22 +346,28 @@ export class TingfengSession {
         await this.enginePool.syncState(executable,{
           handId:this.handId,seq:this.streamSeq,requests:prefix,
           matchContext:input.match_context,opponentHandConstraints:null,
-          ponder:false,
+          kokushiRoute:kokushiRouteActive,ponder:false,
         });
         this._streamHasOpponentConstraints=false;
+        this._streamKokushiRoute=kokushiRouteActive;
         this._syncedExecutable=executable;
         this._syncedPrefixJson=prefixKey;
         this._syncedPrefixLen=prefix.length;
-      }else if(this._streamHasOpponentConstraints&&!activeConstraints){
+      }else if((this._streamHasOpponentConstraints&&!activeConstraints)||this._streamKokushiRoute!==kokushiRouteActive){
+        const clearConstraints=this._streamHasOpponentConstraints&&!activeConstraints;
         await this.enginePool.pushEvents(executable,{
           handId:this.handId,seq:this.streamSeq,events:[],
-          opponentHandConstraints:null,ponder:false,
+          ...(clearConstraints?{opponentHandConstraints:null}:{}),
+          kokushiRoute:kokushiRouteActive,ponder:false,
         });
-        this._streamHasOpponentConstraints=false;
+        if(clearConstraints)this._streamHasOpponentConstraints=false;
+        this._streamKokushiRoute=kokushiRouteActive;
       }
+      this._streamKokushiRoute=kokushiRouteActive;
       return this.enginePool.decideStream(executable,{
         handId:this.handId,seq:this.streamSeq,prefixRequests:prefix,event:ev,reuseObserved:false,
         matchContext:input.match_context,opponentHandConstraints:input.opponent_hand_constraints??null,
+        kokushiRoute:kokushiRouteActive,
         callSearch:input.call_search,fallbackRequests:this._cleanRequests(input.requests),
       },opts);
     };
@@ -419,7 +444,18 @@ export class TingfengSession {
     if(!this._streamEnabled||!this.requests.length)return;
     const exe=executable??this._streamExe();
     const fullKey=this._prefixKey(this.requests);
-    if(this._syncedExecutable===exe&&this._syncedPrefixJson===fullKey)return;
+    const kokushiRouteActive=this._kokushiRouteActive();
+    if(this._syncedExecutable===exe&&this._syncedPrefixJson===fullKey){
+      if(this._streamKokushiRoute!==kokushiRouteActive){
+        this._streamKokushiRoute=kokushiRouteActive;
+        void this.enginePool.pushEvents(exe,{
+          handId:this.handId,seq:this.streamSeq,events:[],
+          matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),
+          kokushiRoute:kokushiRouteActive,ponder:true,
+        }).catch(()=>{});
+      }
+      return;
+    }
     const prevLen=this._syncedPrefixLen;
     if(this._syncedExecutable===exe&&prevLen>0&&this.requests.length>prevLen&&
        this._prefixKey(this.requests.slice(0,prevLen))===this._syncedPrefixJson){
@@ -427,9 +463,11 @@ export class TingfengSession {
       this.streamSeq++;
       this._syncedPrefixJson=fullKey;
       this._syncedPrefixLen=this.requests.length;
+      this._streamKokushiRoute=kokushiRouteActive;
       void this.enginePool.pushEvents(exe,{
         handId:this.handId,seq:this.streamSeq,events:delta,
-        matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),ponder:true,
+        matchContext:this._normalizedMatchContext(),opponentHandConstraints:this._streamConstraintPatch(),
+        kokushiRoute:kokushiRouteActive,ponder:true,
       }).catch(()=>{});
     }else{
       this._syncedExecutable=exe;

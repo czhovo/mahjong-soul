@@ -24,14 +24,14 @@ class ResultPageArchive:
  def __init__(self,root=ROOT,players=4):
   self.players=players
   self.nickname=Nickname()
-  self.root=Path(root);self.active=None;self.missing=0
+  self.root=Path(root);self.active=None;self.missing=0;self.other_win_streak=0
   self.pending_win=None
   self.last_match_seen=None
   self.match_finalized=False
  def begin_match(self):
   if self.nickname is not None:
    self.nickname.table_checked=False;self.nickname.candidates.clear()
-  self.active=None;self.match_finalized=False;self.missing=0
+  self.active=None;self.match_finalized=False;self.missing=0;self.other_win_streak=0
  def restore_match(self,page,captured_at):
   raw=page.get('record') or page.get('screenshot') or ''
   if page.get('kind')!='match-result' or not raw:return
@@ -73,6 +73,7 @@ class ResultPageArchive:
   log_path=self.root/WIN_RECORDS_FILE
   _append_record(log_path,line)
   self.pending_win=None
+  self.other_win_streak=0
   return line
 
  def observe(self,native,observation,captured_at,*,confirm=None):
@@ -82,22 +83,29 @@ class ResultPageArchive:
 
  def observe_page(self,native,page,captured_at):
   if not page:
-   self.missing+=1
+   self.missing+=1;self.other_win_streak=0
    # One failed name match during an animation is not a page exit.
    saved=self.flush_win() if self.missing>=2 else None
    return {'kind':'saved-screenshot','screenshot':saved} if saved else None
   self.missing=0
   if page['kind']=='match-result':
+   self.other_win_streak=0
    self.last_match_seen=captured_at
    result={**page,'archivePending':True}
    saved=self.flush_win()
    if saved:result['additional_screenshots']=[saved]
    return result
   if page['kind']=='other-win-settlement':
-   saved=self.flush_win()
+   # Require 2 consecutive other-win frames before flushing pending_win so a single
+   # transient animation glitch never flushes an incomplete own-win record prematurely.
+   self.other_win_streak+=1
+   saved=self.flush_win() if self.other_win_streak>=2 else None
    if saved:return {**page,'additional_screenshots':[saved]}
    return page
   if page['kind']=='own-win-settlement' and not self.match_finalized:
-   # Keep the last observed pixels even when the recognized fields are unchanged.
-   self.pending_win=(native.copy(),page,captured_at)
+   self.other_win_streak=0
+   # Keep the last observed pixels even when the recognized fields are unchanged,
+   # but never downgrade an already-complete pending_win with an incomplete frame.
+   if self.pending_win is None or page.get('complete') or not self.pending_win[1].get('complete'):
+    self.pending_win=(native.copy(),page,captured_at)
   return page

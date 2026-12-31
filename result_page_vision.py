@@ -81,7 +81,18 @@ def read_rank_result(image,players,nickname=None):
  rows=ROWS[:players]
  names=[name_match(image,n,'rank',nickname) for n,_,_ in rows]
  hits=[i for i,v in enumerate(names) if v>=.75]
- if len(hits)!=1 or (nickname is not None and names[hits[0]]-max((v for j,v in enumerate(names) if j!=hits[0]),default=0)<.08):return None
+ if len(hits)!=1 or (nickname is not None and names[hits[0]]-max((v for j,v in enumerate(names) if j!=hits[0]),default=0)<.08):
+  # OCR fallback when pixel template matching is borderline (e.g. table-only small template).
+  if nickname is not None and getattr(nickname,'text',None):
+   ocr_scores=[nickname.match_text(image,n,'rank',pixel_score=names[idx]) for idx,(n,_,_) in enumerate(rows)]
+   ocr_hits=[i for i,v in enumerate(ocr_scores) if v>=.8]
+   if len(ocr_hits)==1:
+    hits=ocr_hits
+    names=[max(a,b) for a,b in zip(names,ocr_scores)]
+   else:
+    return None
+  else:
+   return None
  i=hits[0];score=number(image,rows[i][1]);pt=number(image,rows[i][2],True)
  return {'kind':'match-result','nameScore':names[i],'rank':i+1,'points':score['value'],'ptChange':pt['value'],'complete':score['value'] is not None and pt['value'] is not None,'evidence':{'points':score,'pt':pt}}
 
@@ -153,5 +164,16 @@ def read_result_page(image,players=4,*,confirm=None,nickname=None,include_yaku=T
   return {'kind':'own-win-settlement','nameScore':confidence,**totals,'yakuSuffix':suffix}
  win_type,badge_score=read_win_badge(image)
  if win_type:
-  return {'kind':'other-win-settlement','winType':win_type,'badgeScore':badge_score}
+  # Only invoke OCR fallback once a win settlement badge is positively detected
+  # (zero overhead on normal in-game frames).
+  diag={}
+  if nickname is not None and getattr(nickname,'text',None):
+   text_conf=nickname.match_text(image,WIN,'win',pixel_score=confidence)
+   if text_conf>=.8:
+    totals=read_win_values(image,players=players)
+    suffix=read_yaku(image,totals) if include_yaku and totals['complete'] else ''
+    return {'kind':'own-win-settlement','nameScore':round(max(confidence,text_conf),4),'nameMatchSource':'ocr-fallback',**totals,'yakuSuffix':suffix}
+   last_txt,last_sc=getattr(nickname,'last_ocr_match',(None,0.0))
+   diag={'nameScore':round(float(confidence),4),'winOcrText':last_txt,'winOcrScore':round(float(last_sc),4)}
+  return {'kind':'other-win-settlement','winType':win_type,'badgeScore':badge_score,**diag}
  return None

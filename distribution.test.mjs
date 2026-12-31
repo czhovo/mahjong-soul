@@ -37,8 +37,8 @@ test('all local JS imports in root and ui/ exist and stay within repository',asy
  await checkDir(join(root,'ui'));
 });
 
-test('default engine is v136 and v19 CLI arguments work as expected',()=>{
- assert.match(DEFAULT_EXECUTABLE,/v136-5p5/);
+test('default engine is v141 and v21 CLI arguments work as expected',()=>{
+ assert.match(DEFAULT_EXECUTABLE,/v141-5p5/);
  assert.equal(parseResidentArgs(['-b']).briefPostMatch,true);
  assert.equal(parseResidentArgs(['-g']).goldRoom,true);
  assert.equal(parseResidentArgs(['-t']).jadeRoom,true);
@@ -68,17 +68,17 @@ test('required calibrated digit and empty-table templates are shipped separately
  await access(join(root,'templates/empty-table-ref.png'));
 });
 
-test('release manifest pins v136 & v39 engines and verified runtime helpers',async()=>{
+test('release manifest pins v141 & v44 engines and verified runtime helpers',async()=>{
  const manifest=JSON.parse(await readFile(join(root,'release-manifest.json'),'utf8'));
  const pins=JSON.parse(await readFile(join(root,'engine-pins.json'),'utf8'));
- assert.equal(manifest.controller,'v19');
+ assert.equal(manifest.controller,'v21');
  assert.equal(manifest.recognize,'v9');
  assert.equal(manifest.execute,'v4');
- assert.equal(JSON.parse(await readFile(join(root,'package.json'),'utf8')).version,'19.0.0');
+ assert.equal(JSON.parse(await readFile(join(root,'package.json'),'utf8')).version,'21.0.0');
  assert.equal(manifest.engines.length,6);
  for(const entry of manifest.engines){
   const groupKey=entry.players===3?'tingyuan':'tingfeng';
-  const releaseKey=entry.players===3?'v39':'v136';
+  const releaseKey=entry.players===3?'v44':'v141';
   assert.equal(entry.sha256,pins[groupKey][releaseKey][entry.profile]);
  }
  assert.equal(manifest.pointer.length,2);

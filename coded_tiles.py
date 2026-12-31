@@ -70,7 +70,7 @@ def tile_image(index):
     draw_label(face,TILES[index],(2,54,50,72),11)
     return face
 
-def decode(image,detector=None,*,min_edge=12):
+def decode(image,detector=None,*,min_edge=9.5):
     corners,ids,rejected=(DETECTOR if detector is None else detector).detectMarkers(image)
     if ids is None:return []
     return [{'tile':TILES[int(i)],'id':int(i),'corners':c[0].tolist()}
@@ -78,21 +78,26 @@ def decode(image,detector=None,*,min_edge=12):
             if 0<=int(i)<len(TILES)
             and min(np.linalg.norm(c[0]-np.roll(c[0],1,axis=0),axis=1))>=min_edge]
 
+def _aruco_luma(image):
+    """Channel-max (HSV V) for ArUco decoding: saturated W/B/T/Z suit stripes
+    map to bright ~240 instead of dark gray (~63-72), preventing black-border bleed."""
+    return image.max(axis=2) if image.ndim==3 else image
+
 def decode_fast(image,*,color_image=None,offset=(0,0),scale=(1.0,1.0)):
-    """Single-pass grayscale ArUco decode with one color_check per hit.
+    """Single-pass channel-max ArUco decode with one color_check per hit.
 
     Fast path for full regions; any missed white face outline is retried on
     its tight single-tile crop via decode_consensus().
     """
     sx,sy=scale
-    min_edge=12*min(sx,sy)
-    gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY) if image.ndim==3 else image
+    min_edge=9.5*min(sx,sy)
+    luma=_aruco_luma(image)
     src_color=color_image if color_image is not None else (image if image.ndim==3 else None)
     ox,oy=offset
-    hits=_parallel_decode(gray,min_edge)
+    hits=_parallel_decode(luma,min_edge)
     result=[]
     for hit in hits:
-        item={**hit,'recognition':marker_quality(gray,hit)}
+        item={**hit,'recognition':marker_quality(luma,hit)}
         if src_color is not None:
             pts=np.asarray(hit['corners'],dtype=np.float32)+np.float32([ox,oy])
             item['color']=color_check(src_color,pts,hit['tile'])
@@ -103,13 +108,15 @@ def decode_consensus(image,*,color_image=None,offset=(0,0),scale=(1.0,1.0)):
     """Exact codes across thresholds; reject conflicting IDs at one position."""
     sx,sy=scale
     smin=min(sx,sy)
-    min_edge=12*smin
+    min_edge=9.5*smin
     block_size=max(3,int(round(15*smin))|1)
-    gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY) if image.ndim==3 else image
+    luma=_aruco_luma(image)
     src_color=color_image if color_image is not None else (image if image.ndim==3 else None)
     ox,oy=offset
-    adaptive=cv2.adaptiveThreshold(gray,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,cv2.THRESH_BINARY,block_size,4)
-    variants=[gray,adaptive]+[cv2.threshold(gray,t,255,cv2.THRESH_BINARY)[1] for t in (140,180,210,230)]
+    adaptive=cv2.adaptiveThreshold(luma,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,cv2.THRESH_BINARY,block_size,4)
+    variants=[luma,adaptive]+[cv2.threshold(luma,t,255,cv2.THRESH_BINARY)[1] for t in (140,180,210,230)]
+    if image.ndim==3:
+        variants.append(cv2.cvtColor(image,cv2.COLOR_BGR2GRAY))
     groups=[]
     results=_decode_pool.map(lambda v:_parallel_decode(v,min_edge),variants) if _decode_pool else map(lambda v:_parallel_decode(v,min_edge),variants)
     for hits in results:
@@ -143,9 +150,12 @@ def decode_consensus(image,*,color_image=None,offset=(0,0),scale=(1.0,1.0)):
         if len(unique_ids)==1:
             chosen=hits[0]
             if check is None and src_color is not None:
-                pts=np.asarray(chosen['corners'],dtype=np.float32)+np.float32([ox,oy])
-                check=color_check(src_color,pts,chosen['tile'])
-            item={**chosen,'recognition':marker_quality(gray,chosen)}
+                for cand in hits:
+                    pts=np.asarray(cand['corners'],dtype=np.float32)+np.float32([ox,oy])
+                    cand_check=color_check(src_color,pts,cand['tile'])
+                    if check is None:check=cand_check;chosen=cand
+                    if cand_check['verified']:check=cand_check;chosen=cand;break
+            item={**chosen,'recognition':marker_quality(luma,chosen)}
             if check is not None:item['color']=check
             result.append(item)
     return result

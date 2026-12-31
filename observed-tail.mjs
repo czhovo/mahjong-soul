@@ -6,18 +6,21 @@ const sameFace=(a,b)=>a?.tile===b?.tile&&a?.sideways===b?.sideways;
 const direct=t=>t&&!t.tracking&&t.color?.verified&&typeof t.sideways==='boolean';
 const allPositions=['self',...GAME.opponents];
 
-// Returns true if any other player's currently visible melds contain a CHI/PENG/GANG
-// (or upgraded BUGANG) claiming `oldTile` from `discardPos`, even if that call has not
-// yet been committed to `session.requests`. In that case, a new tile landing in the
-// same river slot is a fresh discard after the old tile was called away — NEVER an OCR error.
+const normTile=t=>t?.endsWith('0')?t[0]+'5':t;
+
+// Returns true if any other player's currently visible melds (including spatially
+// isolated partial_groups or direct decoded meld faces when a band is incomplete)
+// contain a CHI/PENG/GANG (or upgraded BUGANG) claiming `oldTile` from `discardPos`,
+// even if that call has not yet been committed to `session.requests`. In that case,
+// a new tile landing in the same river slot is a fresh discard after the old tile
+// was called away — NEVER an OCR error.
 export function tileClaimedInCurrentMelds(raw,r,discardPos,oldTile){
  if(!raw||!r||!discardPos||!oldTile)return false;
  const discardIdx=allPositions.indexOf(discardPos);
  for(const owner of allPositions){
   if(owner===discardPos)continue;
   const band=owner==='self'?raw.own_melds:raw.opponent_melds?.[owner];
-  const groups=band?.groups;
-  if(!Array.isArray(groups)||!groups.length)continue;
+  const groups=[...(Array.isArray(band?.groups)?band.groups:[]),...(Array.isArray(band?.partial_groups)?band.partial_groups:[])];
   const ownerIdx=allPositions.indexOf(owner);
   for(const g of groups){
    if(!['CHI','PENG','GANG','BUGANG'].includes(g?.kind))continue;
@@ -31,8 +34,19 @@ export function tileClaimedInCurrentMelds(raw,r,discardPos,oldTile){
     return true;
    }
   }
+  if(!band?.complete){
+   const rawFaces=(owner==='self'?raw.meld_faces?.tiles:raw.opponent_meld_faces?.[owner]?.tiles)??[];
+   if(rawFaces.some(t=>t?.color?.verified&&!t.tracking&&normTile(t.tile)===normTile(oldTile)))return true;
+  }
  }
  return false;
+}
+function otherMeldsIncomplete(raw,discardPos){
+ return allPositions.some(p=>{
+  if(p===discardPos)return false;
+  const m=p==='self'?raw.own_melds:raw.opponent_melds?.[p];
+  return !m?.complete||m.historyRetained||m.groups?.some(g=>g.tracking||g.estimated);
+ });
 }
 // Map occupied slots back to their originating requests. A claimed discard
 // leaves its river; a bundled CHI/PENG also contributes the caller's discard.
@@ -58,7 +72,7 @@ export function reviseOlderDiscard(marks,session,raw,conflicts){
   const isRiichiUpgrade=Boolean(c.previous===c.observed&&c.previousSideways===false&&c.observedSideways===true&&old?.kind==='PLAY'&&!row.some(q=>q.kind==='LIZHI'));
   if(!isRiichiUpgrade&&(c.previous===c.observed||c.previousSideways!==c.observedSideways))continue;
   if(!direct(t)||t.tile!==c.observed||t.row*6+t.column!==slot||old?.tile!==c.previous||!['PLAY','LIZHI'].includes(old.kind))continue;
-  if(tileClaimedInCurrentMelds(raw,r,pos,old.tile))continue;
+  if(!isRiichiUpgrade&&(c.wasShortened||otherMeldsIncomplete(raw,pos)||tileClaimedInCurrentMelds(raw,r,pos,old.tile)))continue;
   if(row.length>region.tiles.length||!row.every((q,i)=>i===slot||q.tile===region.tiles[i].tile))continue;
   const nextKind=isRiichiUpgrade?'LIZHI':old.kind;
   const key=JSON.stringify([r,pos,slot,old.index,old.tile,t.tile,nextKind]);seen.add(key);

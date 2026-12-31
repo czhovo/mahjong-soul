@@ -303,7 +303,8 @@ export class ResidentLogParser {
       };
       s.runtime.lastEventAt = at;
       s.runtime.frozenImage = false;
-      if (Number.isSafeInteger(th.search?.nodes)) s.runtime.lastNodes = th.search.nodes;
+      const displayCount = th.search?.displayEvalCalls ?? th.search?.nodes;
+      if (Number.isSafeInteger(displayCount)) s.runtime.lastNodes = displayCount;
       if (th.search?.budgetId) s.runtime.activeBudget = th.search.budgetId;
       this._dirty = true;
 

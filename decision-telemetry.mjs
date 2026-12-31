@@ -1,5 +1,11 @@
-import {searchSummary as existingSearchSummary} from './sanma-telemetry.mjs';
-// Preserve the engine's own termination reason and node count.
+import {
+ searchSummary as existingSearchSummary,
+ displayEvalCount,
+ computeSearchHealth,
+ startupAnomalySuffix,
+} from './sanma-telemetry.mjs';
+export {displayEvalCount,computeSearchHealth,startupAnomalySuffix};
+// Preserve the engine's own termination reason and logical evaluation count.
 export function parseDecisionTelemetry(stderr,response){
  let result=null;
  for(const line of String(stderr??'').split(/\r?\n/)){
@@ -7,23 +13,33 @@ export function parseDecisionTelemetry(stderr,response){
  }
  return result;
 }
+function drawMaskCount(mask){
+ if(!Number.isSafeInteger(mask)||mask<0||mask>=2**34)return null;
+ return mask.toString(2).replaceAll('0','').length;
+}
 function layerCount(t,kind,count){
- let n=count.completed;
- if(Number.isInteger(n)&&n<count.target){
-  const rows=t.parallel?.layers;
-  const p=Array.isArray(rows)?rows.map(l=>l?.['shared_'+kind+'_policy']).findLast(p=>p?.['target_'+kind+'_depth']===n+1):null;
-  let done=0,total=0;
-  if(kind==='progress'&&Array.isArray(p?.required_units)&&Array.isArray(p.coverage_units)){
-   const required=new Set(p.required_units);
-   total=required.size;done=[...new Set(p.coverage_units)].filter(x=>required.has(x)).length;
-  }else if(kind==='shape'&&[p?.required_draw_mask,p?.coverage_mask].every(x=>Number.isSafeInteger(x)&&x>=0)){
-   const bits=x=>x.toString(2).replaceAll('0','').length;
-   const required=BigInt(p.required_draw_mask);
-   total=bits(required);done=bits(BigInt(p.coverage_mask)&required);
-  }
-  if(total)n+=done/total;
+ const {completed,target}=count;
+ const plain=`${completed}/${target}`;
+ if(!Number.isSafeInteger(completed)||completed>=target||!Array.isArray(t.parallel?.layers))return plain;
+ const layer=t.parallel.layers.findLast(l=>l?.[`shared_${kind}_policy`]?.[`target_${kind}_depth`]===completed+1);
+ if(!layer||layer.committed!==false)return plain;
+ const m=layer[`shared_${kind}_policy`];
+ if(m?.policy_published_at_exit!==true)return plain;
+ let done=0,total=0;
+ if(kind==='progress'){
+  if(!Array.isArray(m.required_units)||!Array.isArray(m.coverage_units))return plain;
+  const typed=m.required_units.filter(x=>/^(own|offer):/.test(x));
+  const required=new Set(typed.length?typed:m.required_units);
+  total=required.size;done=new Set(m.coverage_units.filter(x=>required.has(x))).size;
+ }else{
+  total=drawMaskCount(m.required_draw_mask);
+  if(total===null||!Number.isSafeInteger(m.coverage_mask)||m.coverage_mask<0||m.coverage_mask>=2**34)return plain;
+  const bits=x=>x.toString(2).replaceAll('0','').length;
+  done=bits(BigInt(m.coverage_mask)&BigInt(m.required_draw_mask));
  }
- return Number.isInteger(n)?String(n):n.toFixed(2);
+ if(!total||!done)return plain;
+ const hundredths=Math.max(1,Math.min(99,Math.round(100*done/total)));
+ return `${completed}.${String(hundredths).padStart(2,'0')}/${target}`;
 }
 function isPolicyFilteredPass(t,response){
  if(!t||response?.trim()!=='PASS')return false;
@@ -31,10 +47,11 @@ function isPolicyFilteredPass(t,response){
  if(['completed_search','time_limit','deadline_fallback','memory_limit','out_of_memory','memory_exhausted'].includes(r)||t.stop_flags?.time_limit)return false;
  if(/bad_alloc|out of memory/i.test([t.exception,t.parallel_error].filter(Boolean).join(' ')))return false;
  if(t.search_executed===false)return true;
- return (t.nodes===0||t.nodes==null)&&/filtered.*call|no_eligible_call|no_legal_call|forced_pass|policy_pass/i.test(r);
+ const count=displayEvalCount(t);
+ return (count===0||count===null)&&/filtered.*call|no_eligible_call|no_legal_call|forced_pass|policy_pass/i.test(r);
 }
-export function searchSummary(t,response){
- if(process.env.MAJSOUL_CONTROLLER_GAME==='sanma'||/^tingyuan-/.test(t?.version??''))return existingSearchSummary(t,response);
+export function searchSummary(t,response,{includeStartupAnomalies=false}={}){
+ if(process.env.MAJSOUL_CONTROLLER_GAME==='sanma'||/^tingyuan-/.test(t?.version??''))return existingSearchSummary(t,response,{includeStartupAnomalies});
  if(isPolicyFilteredPass(t,response))return '（PASS by policy）';
  let reason='其他';
  if(t){
@@ -45,7 +62,9 @@ export function searchSummary(t,response){
   else if(r==='kita_wins_joint_candidate_comparison'&&t.search_executed===true)reason='搜索完成';
  }
  const counts=[t?.layer_completion?.progress,t?.layer_completion?.shape];
- const valid=counts.every(x=>x&&Number.isFinite(x.completed)&&Number.isSafeInteger(x.target)&&x.completed>=0&&x.completed<=x.target);
- const layers=valid?`，${layerCount(t,'progress',counts[0])}/${counts[0].target}，${layerCount(t,'shape',counts[1])}/${counts[1].target}`:'';
- return `（${reason} ${Number.isSafeInteger(t?.nodes)&&t.nodes>=0?t.nodes:'未知'}${layers}）`;
+ const valid=counts.every(x=>x&&Number.isSafeInteger(x.completed)&&Number.isSafeInteger(x.target)&&x.completed>=0&&x.completed<=x.target);
+ const layers=valid?`，${layerCount(t,'progress',counts[0])}，${layerCount(t,'shape',counts[1])}`:'';
+ const anomaly=includeStartupAnomalies?startupAnomalySuffix(t):'';
+ const evalCount=displayEvalCount(t);
+ return `（${reason} ${evalCount!==null?evalCount:'未知'}${layers}${anomaly}）`;
 }

@@ -227,6 +227,7 @@ const state = {
     candKey: '',
     waitsKey: '',
     chartKey: '',
+    searchPerfKey: '',
   },
   lastWindowProbe: null,
   lastCutInSig: '',
@@ -891,6 +892,7 @@ function resetLiveRenderCache() {
   state.renderCache.candKey = '';
   state.renderCache.waitsKey = '';
   state.renderCache.chartKey = '';
+  state.renderCache.searchPerfKey = '';
 }
 
 function syncUptimeTimer(running, startedAt) {
@@ -1894,13 +1896,37 @@ function renderLiveBoard(live, running) {
       timingEl.title = `识别 ${dec.timing.recognition} · 决策 ${dec.timing.decision}${dec.timing.searchSummary ? `（${dec.timing.searchSummary}）` : ''} · 总计 ${dec.timing.total}`;
     } else if (analysis?.search?.elapsedMs != null) {
       timingEl.hidden = false;
-      const nodesStr = analysis.search.nodes != null
-        ? (analysis.search.nodes >= 10000 ? `${(analysis.search.nodes / 1000).toFixed(1)}k` : analysis.search.nodes.toLocaleString('zh-CN'))
+      const evalCnt = analysis.search.displayEvalCalls ?? analysis.search.nodes;
+      const nodesStr = evalCnt != null
+        ? (evalCnt >= 10000 ? `${(evalCnt / 1000).toFixed(1)}k` : evalCnt.toLocaleString('zh-CN'))
         : null;
       timingEl.textContent = `推演 ${analysis.search.elapsedMs}ms${nodesStr ? ` · ${nodesStr}节点` : ''}`;
-      timingEl.title = `推演 ${analysis.search.elapsedMs}ms${analysis.search.nodes != null ? ` · ${analysis.search.nodes.toLocaleString('zh-CN')} 节点` : ''}`;
+      timingEl.title = `推演 ${analysis.search.elapsedMs}ms${evalCnt != null ? ` · ${evalCnt.toLocaleString('zh-CN')} 评估` : ''}`;
     } else {
       timingEl.hidden = true;
+    }
+
+    const searchPerfEl = $('#live-search-perf');
+    if (searchPerfEl) {
+      const searchObj = analysis?.search || null;
+      const perfKey = searchObj?.hasDetails
+        ? JSON.stringify([
+            searchObj.displayEvalCalls, searchObj.nodes, searchObj.futureCallBranches, searchObj.callLeafResidueEvals,
+            searchObj.cpuRealizationPct, searchObj.effectiveParallelism, searchObj.nonSearchOverheadSeconds,
+            searchObj.committedWorkRatioPct, searchObj.layers?.length ?? 0, searchObj.yakumanProbs?.length ?? 0,
+            searchObj.decisionSeconds, searchObj.elapsedMs,
+          ])
+        : 'empty';
+      if (perfKey !== state.renderCache.searchPerfKey) {
+        state.renderCache.searchPerfKey = perfKey;
+        if (searchObj?.hasDetails) {
+          searchPerfEl.hidden = false;
+          searchPerfEl.innerHTML = renderSearchPerfInnerHtml(searchObj);
+        } else {
+          searchPerfEl.hidden = true;
+          searchPerfEl.innerHTML = '';
+        }
+      }
     }
   }
 
@@ -2731,6 +2757,119 @@ async function selectReplayRun(run, sessionName = null) {
   }
 }
 
+function renderSearchPerfInnerHtml(search) {
+  if (!search || !search.hasDetails) return '';
+  const fmtInt = v => (Number.isSafeInteger(v) ? v.toLocaleString('zh-CN') : null);
+  const evalNum = search.displayEvalCalls ?? search.nodes;
+  const cpuWarn = search.cpuRealizationPct != null && search.cpuRealizationPct < 85;
+  const overheadWarn = search.nonSearchOverheadSeconds != null && search.nonSearchOverheadSeconds > 0.3;
+
+  const summaryTags = [];
+  if (evalNum != null) summaryTags.push(`<span class="perf-chip">评估 <strong>${evalNum.toLocaleString('zh-CN')}</strong></span>`);
+  if (search.searchSeconds != null) summaryTags.push(`<span class="perf-chip">搜索 <strong>${search.searchSeconds.toFixed(2)}s</strong></span>`);
+  else if (search.elapsedMs != null) summaryTags.push(`<span class="perf-chip">耗时 <strong>${search.elapsedMs}ms</strong></span>`);
+  if (cpuWarn) summaryTags.push(`<span class="perf-chip is-warn">CPU受限 ${Math.round(search.cpuRealizationPct)}%</span>`);
+  if (overheadWarn) summaryTags.push(`<span class="perf-chip is-warn">非搜索阻塞 ${search.nonSearchOverheadSeconds.toFixed(2)}s</span>`);
+  if (Array.isArray(search.yakumanProbs) && search.yakumanProbs.length) {
+    const topY = search.yakumanProbs[0];
+    summaryTags.push(`<span class="perf-chip is-yakuman">${escapeHtml(topY.label)} ${topY.probPct.toFixed(2)}%</span>`);
+  }
+
+  const scaleItems = [];
+  if (search.mainEvalCalls != null) scaleItems.push(['主树评估', fmtInt(search.mainEvalCalls)]);
+  else if (search.evalCalls != null) scaleItems.push(['总评估局面', fmtInt(search.evalCalls)]);
+  if (search.evalCalls != null && search.mainEvalCalls != null && search.evalCalls !== search.mainEvalCalls) {
+    scaleItems.push(['含残差总评估', fmtInt(search.evalCalls)]);
+  }
+  if (search.nodes != null) scaleItems.push(['实际新算节点', fmtInt(search.nodes)]);
+  if (search.futureCallBranches != null) scaleItems.push(['未来鸣牌分支', fmtInt(search.futureCallBranches)]);
+  if (search.callLeafResidueEvals != null) scaleItems.push(['鸣牌残差叶', fmtInt(search.callLeafResidueEvals)]);
+
+  const healthItems = [];
+  if (search.cpuRealizationPct != null) {
+    healthItems.push(['CPU 实得率', `${search.cpuRealizationPct.toFixed(1)}%`, cpuWarn ? 'is-warn' : '']);
+  }
+  if (search.effectiveParallelism != null) {
+    healthItems.push(['有效并行度', `${search.effectiveParallelism.toFixed(2)}x`, '']);
+  }
+  if (search.nonSearchOverheadSeconds != null) {
+    healthItems.push(['非搜索开销', `${search.nonSearchOverheadSeconds.toFixed(3)}s`, overheadWarn ? 'is-warn' : '']);
+  }
+  if (search.committedWorkRatioPct != null) {
+    healthItems.push(['有效层耗时占比', `${search.committedWorkRatioPct.toFixed(1)}%`, '']);
+  }
+  if (search.decisionSeconds != null) {
+    healthItems.push(['引擎总耗时', `${search.decisionSeconds.toFixed(3)}s`, '']);
+  }
+
+  const statusMeta = {
+    committed: {text: '已提交', cls: 'is-committed'},
+    partial: {text: '部分发布', cls: 'is-partial'},
+    discarded: {text: '未发布作废', cls: 'is-discarded'},
+  };
+  const layersHtml = Array.isArray(search.layers) && search.layers.length
+    ? `<div class="perf-section">
+         <div class="perf-section-title">层展开详情</div>
+         <div class="perf-layer-list tabular-nums">
+           ${search.layers.map(l => {
+             const st = statusMeta[l.status] || statusMeta.committed;
+             const cov = l.coveragePct != null && l.status !== 'committed' ? ` · 覆盖 ${l.coveragePct}%` : '';
+             const pct = l.sharePct != null ? l.sharePct : 0;
+             return `
+               <div class="perf-layer-row">
+                 <span class="perf-layer-name">${escapeHtml(l.label)}</span>
+                 <span class="perf-status-tag ${st.cls}">${st.text}${cov}</span>
+                 <div class="perf-layer-bar"><div class="perf-layer-fill ${st.cls}" style="width:${Math.max(2, Math.min(100, pct))}%"></div></div>
+                 <span class="perf-layer-time">${l.wallSeconds != null ? `${l.wallSeconds.toFixed(3)}s` : '—'}${l.sharePct != null ? ` (${l.sharePct.toFixed(1)}%)` : ''}</span>
+               </div>
+             `;
+           }).join('')}
+         </div>
+       </div>`
+    : '';
+
+  const yakumanHtml = Array.isArray(search.yakumanProbs) && search.yakumanProbs.length
+    ? `<div class="perf-section">
+         <div class="perf-section-title">役满独立概率</div>
+         <div class="perf-yakuman-row tabular-nums">
+           ${search.yakumanProbs.map(y => `<span class="perf-yakuman-pill"><strong>${escapeHtml(y.label)}</strong> ${y.probPct.toFixed(2)}%</span>`).join('')}
+         </div>
+       </div>`
+    : '';
+
+  return `
+    <summary class="search-perf-summary tabular-nums">
+      <span class="perf-summary-title">搜索与性能详情</span>
+      <span class="perf-summary-chips">${summaryTags.join('')}</span>
+    </summary>
+    <div class="search-perf-body tabular-nums">
+      ${scaleItems.length ? `
+        <div class="perf-section">
+          <div class="perf-section-title">搜索规模拆分</div>
+          <div class="perf-kv-grid">
+            ${scaleItems.map(([k, v]) => `<div class="perf-kv"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+      ${healthItems.length ? `
+        <div class="perf-section">
+          <div class="perf-section-title">运行健康度</div>
+          <div class="perf-kv-grid">
+            ${healthItems.map(([k, v, cls]) => `<div class="perf-kv ${cls}"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+      ${layersHtml}
+      ${yakumanHtml}
+    </div>
+  `;
+}
+
+function renderSearchPerformanceHtml(search) {
+  if (!search || !search.hasDetails) return '';
+  return `<details class="search-perf-details">${renderSearchPerfInnerHtml(search)}</details>`;
+}
+
 function renderOpponentBeliefsHtml(beliefs = [], {title = '主动推测', compact = false} = {}) {
   if (!Array.isArray(beliefs) || !beliefs.length) return '';
   const fmtPts = val => (val != null && val > 0 ? `${(val / 1000).toFixed(1)}k` : '—');
@@ -3024,7 +3163,7 @@ function renderReplaySteps() {
           <span>执行 <strong>${escapeHtml(formatActionResponse(d.response))}</strong></span>
           ${reasonsHtml}
           <span>耗时 <strong>${telemetry.elapsedMs != null ? telemetry.elapsedMs + ' ms' : '—'}</strong></span>
-          <span>节点 <strong>${telemetry.nodes != null ? telemetry.nodes.toLocaleString('zh-CN') : '—'}</strong></span>
+          <span>评估 <strong>${(telemetry.displayEvalCalls ?? telemetry.nodes) != null ? (telemetry.displayEvalCalls ?? telemetry.nodes).toLocaleString('zh-CN') : '—'}</strong></span>
         </div>
         <div class="replay-playback-btns">
           <button type="button" class="btn btn-xs ${state.replayPlaying ? 'btn-amber-soft' : 'btn-accent-soft'}" id="replay-play-btn">${state.replayPlaying ? '暂停' : '自动播放'}</button>
@@ -3034,6 +3173,7 @@ function renderReplaySteps() {
         </div>
       </div>
 
+      ${renderSearchPerformanceHtml(telemetry.search)}
       ${renderReconstructedTableHtml(d)}
       ${renderOpponentBeliefsHtml(d.opponentBeliefs, {title: '主动推测快照'})}
 

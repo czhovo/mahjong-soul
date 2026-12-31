@@ -1,9 +1,9 @@
 {
   "name": "mahjong-soul-tingfeng",
-  "version": "19.0.0",
+  "version": "21.0.0",
   "private": true,
   "type": "module",
-  "description": "Automated Mahjong Soul controller (interface v19, recognize v9, execute v4) with Tingfeng v136 / Tingyuan v39 decision engines",
+  "description": "Automated Mahjong Soul controller (interface v21, recognize v9, execute v4) with Tingfeng v141 / Tingyuan v44 decision engines",
   "engines": {
     "node": ">=22"
   },

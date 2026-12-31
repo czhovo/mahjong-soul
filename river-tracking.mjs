@@ -4,7 +4,7 @@ import {frameScale} from './discard-target.mjs';
 // Preserve identities of already observed immutable river tiles when an overlay
 // hides a marker. This is temporal tracking, explicitly not fresh recognition.
 export class RiverObservationCache {
- constructor(){this.sources=new Map();this.identity=null;this.callGroups=new Map();this.calledTails=new Map();}
+ constructor(){this.sources=new Map();this.identity=null;this.callGroups=new Map();this.calledTails=new Map();this.shortenedSlots=new Map();}
  conflicts(raw){
   const r=raw.round;
   if(!r?.seat_identity?.verified||JSON.stringify([r.wind,r.hand_number?.value,r.counters?.honba,r.seat_identity.seats])!==this.identity)return [];
@@ -14,7 +14,9 @@ export class RiverObservationCache {
    const old=srcTiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol);
    const claim=this.calledTails.get(position);
    if(old&&claim&&claim.slot===srcTiles.length-1&&old===srcTiles.at(-1)&&claim.tile===old.tile)return [];
-   return old&&(old.tile!==t.tile||old.sideways!==t.sideways)?[{position,slot:t.row*6+t.column,previous:old.tile,observed:t.tile,previousSideways:old.sideways,observedSideways:t.sideways}]:[];
+   const slot=t.row*6+t.column;
+   const wasShortened=this.shortenedSlots.get(position)?.has(slot)===true;
+   return old&&(old.tile!==t.tile||old.sideways!==t.sideways)?[{position,slot,previous:old.tile,observed:t.tile,previousSideways:old.sideways,observedSideways:t.sideways,wasShortened}]:[];
   }));
  }
  apply(raw){
@@ -23,25 +25,56 @@ export class RiverObservationCache {
   const identity=valid?JSON.stringify([r.wind,r.hand_number.value,r.counters.honba,r.seat_identity.seats]):null;
   // An unreadable animation is not evidence of a new round. Keep prior
   // evidence dormant until the same identity is independently visible again.
-  if(identity&&identity!==this.identity){this.sources.clear();this.callGroups.clear();this.calledTails.clear();this.identity=identity;}
+  if(identity&&identity!==this.identity){this.sources.clear();this.callGroups.clear();this.calledTails.clear();this.shortenedSlots.clear();this.identity=identity;}
   if(!identity)return raw;
   const owners=GAME.positions;
   for(const [i,owner] of owners.entries()){
    const band=owner==='self'?raw.own_melds:raw.opponent_melds?.[owner];
-   if(!band?.complete||band.tracking||band.groups.some(g=>g.estimated||g.tracking))continue;
-   const prior=this.callGroups.get(owner),rest=[...band.groups];
-   if(prior){
-    const same=(a,b)=>a.kind===b.kind&&a.calledIndex===b.calledIndex&&a.tiles[a.calledIndex]===b.tiles[b.calledIndex]&&a.fromRelative===b.fromRelative&&[...a.tiles].sort().join(' ')===[...b.tiles].sort().join(' ');
-    const norm=t=>t?.replace(/0$/,'5');
-    if(!prior.every(g=>{const n=rest.findIndex(m=>same(g,m)||(g.kind==='PENG'&&['BUGANG','GANG'].includes(m.kind)&&g.fromRelative===m.fromRelative&&norm(g.tiles[0])===norm(m.tiles[0])));if(n<0)return false;rest.splice(n,1);return true;}))continue;
-    for(const g of rest){
+   const fullComplete=Boolean(band?.complete&&!band.tracking&&!band.groups.some(g=>g.estimated||g.tracking));
+   const partialGroups=!fullComplete&&!band?.tracking&&Array.isArray(band?.partial_groups)
+    ?band.partial_groups.filter(g=>!g.estimated&&!g.tracking):[];
+   if(!fullComplete&&!partialGroups.length)continue;
+   const prior=this.callGroups.get(owner);
+   const same=(a,b)=>a.kind===b.kind&&a.calledIndex===b.calledIndex&&a.tiles[a.calledIndex]===b.tiles[b.calledIndex]&&a.fromRelative===b.fromRelative&&[...a.tiles].sort().join(' ')===[...b.tiles].sort().join(' ');
+   const norm=t=>t?.replace(/0$/,'5');
+   const matchesPrior=(g,m)=>same(g,m)||(g.kind==='PENG'&&['BUGANG','GANG'].includes(m.kind)&&g.fromRelative===m.fromRelative&&norm(g.tiles[0])===norm(m.tiles[0]));
+   if(fullComplete){
+    const rest=[...band.groups];
+    if(prior){
+     if(!prior.every(g=>{const n=rest.findIndex(m=>matchesPrior(g,m));if(n<0)return false;rest.splice(n,1);return true;}))continue;
+     for(const g of rest){
+      const offset=GAME.relativeOffset[g.fromRelative];
+      if(offset===undefined||!Number.isInteger(g.calledIndex)||!['CHI','PENG','GANG'].includes(g.kind))continue;
+      const source=owners[(i+offset)%owners.length],tiles=this.sources.get(source)?.rivers[source].tiles;
+      if(tiles?.length&&tiles.at(-1).tile===g.tiles[g.calledIndex])this.calledTails.set(source,{slot:tiles.length-1,tile:tiles.at(-1).tile});
+     }
+    }else if(this.sources.size>0){
+     // When a seat's meld band was incomplete since hand start (no prior baseline)
+     // and first becomes available (e.g. via MeldObservationCache partial_groups),
+     // still allow a matching tail claim if the source river has already shortened by 1.
+     for(const g of rest){
+      const offset=GAME.relativeOffset[g.fromRelative];
+      if(offset===undefined||!Number.isInteger(g.calledIndex)||!['CHI','PENG','GANG'].includes(g.kind))continue;
+      const source=owners[(i+offset)%owners.length],tiles=this.sources.get(source)?.rivers[source].tiles;
+      const curRiver=raw.rivers?.[source];
+      if(tiles?.length&&tiles.at(-1).tile===g.tiles[g.calledIndex]&&curRiver?.complete&&curRiver.tiles.length===tiles.length-1){
+       this.calledTails.set(source,{slot:tiles.length-1,tile:tiles.at(-1).tile});
+      }
+     }
+    }
+    this.callGroups.set(owner,structuredClone(band.groups));
+   }else{
+    // Even when another meld in the same band is occluded, a spatially isolated
+    // complete partial group still proves its called discard left the source river.
+    const known=prior??[];
+    for(const g of partialGroups){
+     if(known.some(k=>matchesPrior(k,g)))continue;
      const offset=GAME.relativeOffset[g.fromRelative];
      if(offset===undefined||!Number.isInteger(g.calledIndex)||!['CHI','PENG','GANG'].includes(g.kind))continue;
      const source=owners[(i+offset)%owners.length],tiles=this.sources.get(source)?.rivers[source].tiles;
      if(tiles?.length&&tiles.at(-1).tile===g.tiles[g.calledIndex])this.calledTails.set(source,{slot:tiles.length-1,tile:tiles.at(-1).tile});
     }
    }
-   this.callGroups.set(owner,structuredClone(band.groups));
   }
   const scale=frameScale(raw),nearTol=6*scale;
   let result=raw;
@@ -52,16 +85,30 @@ export class RiverObservationCache {
    const claim=this.calledTails.get(position);
    const canRemove=claim&&old&&claim.slot===old.tiles.length-1&&claim.tile===old.tiles.at(-1)?.tile;
    if(old&&region?.complete&&region.tiles.length<old.tiles.length&&!(canRemove&&region.tiles.length===claim.slot&&region.tiles.every((t,i)=>t.tile===old.tiles[i].tile&&!!t.sideways===!!old.tiles[i].sideways))){
+    let slots=this.shortenedSlots.get(position);
+    if(!slots){slots=new Set();this.shortenedSlots.set(position,slots);}
+    for(let s=region.tiles.length;s<old.tiles.length;s++)slots.add(s);
     if(result===raw)result=structuredClone(raw);
     region=result.rivers[position];region.complete=false;
     region.tiles=old.tiles.map(t=>({...structuredClone(t),tracking:{source:source.id,reason:'no matching call on last discard'}}));continue;
    }
    const riichiCorrectedSlots=new Set();
-   if(old&&region&&!canRemove&&(!source.meldSignature||unchangedMelds)){
+   const shortened=this.shortenedSlots.get(position);
+   const otherMeldIncomplete=GAME.positions.some(p=>{
+    if(p===position)return false;
+    const band=p==='self'?raw.own_melds:raw.opponent_melds?.[p];
+    return !band?.complete||band.historyRetained||band.groups?.some(g=>g.tracking||g.estimated);
+   });
+   if(old&&region&&!canRemove&&(unchangedMelds||(!source.meldSignature&&!otherMeldIncomplete))){
     // Confirmed old identities are immutable at the same occupied location,
-    // EXCEPT a clear sideways false -> true riichi upgrade on the same tile
-    // when this seat had not previously declared riichi.
+    // EXCEPT:
+    // 1) a clear sideways false -> true riichi upgrade on the same tile when
+    //    this seat had not previously declared riichi;
+    // 2) a tail slot that was previously observed completely shortened/vacated
+    //    and now holds a freshly verified different tile (old tail was called away
+    //    while another player's meld band was briefly unreadable).
     const oldHasRiichi=old.tiles.some(v=>v?.sideways===true);
+    const oldTail=old.tiles.at(-1);
     const matches=region.tiles.map((t,i)=>({t,i,known:old.tiles.find(v=>v.center&&t.center&&Math.hypot(v.center[0]-t.center[0],v.center[1]-t.center[1])<nearTol)}))
       .filter(({t,known})=>known&&(known.tile!==t.tile||known.sideways!==t.sideways));
     const conflicts=[];
@@ -69,6 +116,10 @@ export class RiverObservationCache {
      const {t,i,known}=item;
      if(!oldHasRiichi&&known.tile===t.tile&&known.sideways===false&&t.sideways===true&&t.color?.verified&&!t.tracking){
       riichiCorrectedSlots.add(i);
+      continue;
+     }
+     const slot=Number.isInteger(t.row)&&Number.isInteger(t.column)?t.row*6+t.column:i;
+     if(known===oldTail&&shortened?.has(slot)&&known.tile!==t.tile&&t.color?.verified&&!t.tracking){
       continue;
      }
      conflicts.push(item);
@@ -129,7 +180,7 @@ export class RiverObservationCache {
     for(const idx of riichiCorrectedSlots){
      if(savedRegion.tiles[idx])savedRegion.tiles[idx].sideways=false;
     }
-    this.sources.set(position,{id:raw.id,round:structuredClone(r),meldSignature:meldSignature(raw)??source?.meldSignature??null,rivers:{[position]:savedRegion}});
+    this.sources.set(position,{id:raw.id,round:structuredClone(r),meldSignature:meldSignature(raw),rivers:{[position]:savedRegion}});
    }else if(this.sources.has(position))result=trackOccludedRivers(this.sources.get(position),result);
   }
   return result;
@@ -138,7 +189,7 @@ export class RiverObservationCache {
 
 function meldSignature(frame){
  const groups=[frame.own_melds,...GAME.opponents.map(p=>frame.opponent_melds?.[p])];
- return groups.every(g=>g?.complete)?JSON.stringify(groups.map(g=>g.groups.map(m=>({kind:m.kind,tiles:m.tiles,calledIndex:m.calledIndex,fromRelative:m.fromRelative})))):null;
+ return groups.every(g=>g?.complete&&!g.historyRetained&&g.recognitionComplete!==false&&!g.groups?.some(m=>m.tracking||m.estimated))?JSON.stringify(groups.map(g=>g.groups.map(m=>({kind:m.kind,tiles:m.tiles,calledIndex:m.calledIndex,fromRelative:m.fromRelative})))):null;
 }
 
 export function verifiedMarkerExtension(old,next,scale=1){
@@ -204,11 +255,25 @@ export class MeldObservationCache {
    const group=p==='self'?raw.own_melds:raw.opponent_melds?.[p];
    const old=this.sources.get(p);
    // Never promote an inferred concealed kong or retained pixels to a new
-   // confirmed meld. Fresh exact groups can still extend known history.
-   const fresh=group?.complete&&!group.tracking?(group.groups??[]).filter(g=>!g.estimated&&!g.tracking):[];
+   // confirmed meld. Fresh exact groups (including spatially isolated complete
+   // partial groups when another meld in the band is occluded) can extend known history.
+   const fresh=group?.complete&&!group.tracking
+    ?(group.groups??[]).filter(g=>!g.estimated&&!g.tracking)
+    :(!group?.tracking&&Array.isArray(group?.partial_groups)
+      ?group.partial_groups.filter(g=>!g.estimated&&!g.tracking):[]);
    if(!old){
-    if(group?.complete&&!group.tracking&&fresh.length===(group.groups??[]).length)
+    if(group?.complete&&!group.tracking&&fresh.length===(group.groups??[]).length){
      this.sources.set(p,{id:raw.id,groups:structuredClone(fresh)});
+     continue;
+    }
+    if(!fresh.length)continue;
+    this.sources.set(p,{id:raw.id,groups:structuredClone(fresh)});
+    if(out===raw)out=structuredClone(raw);
+    const merged={...group,complete:true,groups:structuredClone(fresh),reason:null,
+     historyRetained:true,recognitionComplete:false};
+    delete merged.tracking;
+    if(p==='self')out.own_melds=merged;
+    else {out.opponent_melds??={};out.opponent_melds[p]=merged;}
     continue;
    }
    const rest=[...fresh],groups=[];

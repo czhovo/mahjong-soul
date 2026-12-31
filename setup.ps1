@@ -79,4 +79,4 @@ New-Item -ItemType Directory -Force -Path (Split-Path $captureTarget) | Out-Null
 Copy-Item -LiteralPath $captureSource -Destination $captureTarget -Force
 Verify-Hash $captureTarget $manifest.capture.sha256
 
-Write-Host "Setup complete (Tingfeng v136 & Tingyuan v39 x64 engines). Run node resident.mjs -g, node resident.mjs -3 -f, or node ui.mjs."
+Write-Host "Setup complete (Tingfeng v141 & Tingyuan v44 x64 engines). Run node resident.mjs -g, node resident.mjs -3 -f, or node ui.mjs."

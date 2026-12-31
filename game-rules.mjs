@@ -12,7 +12,7 @@ export const GAME=Object.freeze({
  initialScores:Object.freeze(sanma?[35000,35000,35000]:[25000,25000,25000,25000]),
  bank:sanma?105000:100000,initialWall:sanma?55:70,
  returnPoints:sanma?35000:25000,endPoints:sanma?40000:30000,
- placement:Object.freeze(sanma?[0,0,-30000]:[0,0,0,-30000]),
+ placement:Object.freeze(sanma?[15000,0,-35000]:[15000,5000,-5000,-40000]),
  scheduledWinds,
  relativeOffset:Object.freeze(sanma?{left:2,right:1}:{left:3,opposite:2,right:1}),
 });

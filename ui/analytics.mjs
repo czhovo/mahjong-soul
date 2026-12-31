@@ -3,7 +3,7 @@ import {dirname, join, resolve, extname, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseWinScreenshotInfo, extractAccountFromFilename} from '../windows-notify.mjs';
 import {firstOpenReasonLabels} from '../terminal-log.mjs';
-import {normalizeOpponentBeliefs} from './live-analysis.mjs';
+import {normalizeOpponentBeliefs, normalizeSearchDiagnostics} from './live-analysis.mjs';
 
 const UI_DIR = dirname(fileURLToPath(import.meta.url));
 const YONMA_ROOT = resolve(UI_DIR, '..');
@@ -813,6 +813,11 @@ function summarizeDecisionRecord(rec, idx, game = 'yonma') {
     players,
   });
 
+  const search = normalizeSearchDiagnostics(t, {
+    elapsedMs: rec?.elapsedMs ?? null,
+    searchSeconds: rec?.searchSeconds ?? null,
+  });
+
   return {
     index: idx + 1,
     observedAt: rec?.observedAt ?? null,
@@ -835,6 +840,9 @@ function summarizeDecisionRecord(rec, idx, game = 'yonma') {
     },
     telemetry: {
       nodes: Number.isSafeInteger(t.nodes) ? t.nodes : null,
+      displayEvalCalls: search.displayEvalCalls,
+      evalCalls: search.evalCalls,
+      mainEvalCalls: search.mainEvalCalls,
       exitReason: t.exit_reason ?? null,
       decisionSeconds: Number.isFinite(t.decision_seconds) ? Number(t.decision_seconds.toFixed(3)) : null,
       elapsedMs: Number.isFinite(rec?.elapsedMs) ? Math.round(rec.elapsedMs) : null,
@@ -843,6 +851,7 @@ function summarizeDecisionRecord(rec, idx, game = 'yonma') {
       pRonBySeat: Array.isArray(t.selected_current_p_ron_by_seat)
         ? t.selected_current_p_ron_by_seat.map(v => (Number.isFinite(v) ? Number((v * 100).toFixed(2)) : 0))
         : null,
+      search,
     },
     table,
     ranked,

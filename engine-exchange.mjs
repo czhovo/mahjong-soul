@@ -7,7 +7,12 @@ function lowerWindowsPriority(child){
  try{os.setPriority(child.pid,os.constants.priority.PRIORITY_BELOW_NORMAL);}catch{}
 }
 
-export function engineExchange(executable,input,{signal,args=['--analyze'],onPhaseStart,onPhaseEnd}={}){
+export function defaultEngineArgs(env=process.env){
+ return env?.MAJSOUL_ENGINE_ANALYZE==='1'?['--analyze']:['--metrics'];
+}
+export const DEFAULT_ENGINE_ARGS=Object.freeze(defaultEngineArgs());
+
+export function engineExchange(executable,input,{signal,args=defaultEngineArgs(),onPhaseStart,onPhaseEnd}={}){
  return new Promise((resolve,reject)=>{
   const child=spawn(executable,args,{windowsHide:true,stdio:['pipe','pipe','pipe'],signal});
   lowerWindowsPriority(child);
@@ -65,7 +70,7 @@ function makeAbortError(message='Engine request aborted',reason=undefined){
 // state_sync/decide/cancel/hand_end/state_inspect), two-phase call_search (with non-destructive
 // call_cancel), ping/session_reset, immediate AbortSignal kill, and lossless crash recovery.
 export class PersistentEngineClient {
- constructor(executable,{args=['--analyze'],controlTimeoutMs=2000}={}){
+ constructor(executable,{args=defaultEngineArgs(),controlTimeoutMs=2000}={}){
   this.executable=executable;
   this.args=[...args];
   this.controlTimeoutMs=controlTimeoutMs;
@@ -340,7 +345,7 @@ export class PersistentEngineClient {
   });
  }
 
- async handStart({handId,seq=1,requests,seat,round=0,hand,doraIndicators,remaining,matchContext,opponentHandConstraints,ponder=true,ponderSeconds=1.2}={}){
+ async handStart({handId,seq=1,requests,seat,round=0,hand,doraIndicators,remaining,matchContext,opponentHandConstraints,kokushiRoute,ponder=true,ponderSeconds=1.2}={}){
   return this._enqueue(async()=>{
    if(this.closed)return null;
    try{
@@ -355,6 +360,7 @@ export class PersistentEngineClient {
     if(Number.isInteger(remaining))payload.remaining=remaining;
     if(matchContext)payload.match_context=matchContext;
     if(opponentHandConstraints)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(typeof kokushiRoute==='boolean')payload.kokushi_route=kokushiRoute;
     const ack=await this._sendControl(payload,'hand_start_ack');
     this.streamHandId=handId;
     this.stats.streamHandStarts++;
@@ -366,7 +372,7 @@ export class PersistentEngineClient {
   });
  }
 
- async pushEvents({handId,seq,events=[],doraIndicators,remaining,matchContext,opponentHandConstraints,ponder=true,ponderSeconds=1.2}={}){
+ async pushEvents({handId,seq,events=[],doraIndicators,remaining,matchContext,opponentHandConstraints,kokushiRoute,ponder=true,ponderSeconds=1.2}={}){
   return this._enqueue(async()=>{
    if(this.closed||!this.alive||this.streamHandId!==handId)return null;
    try{
@@ -375,6 +381,7 @@ export class PersistentEngineClient {
     if(Number.isInteger(remaining))payload.remaining=remaining;
     if(matchContext)payload.match_context=matchContext;
     if(opponentHandConstraints!==undefined)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(typeof kokushiRoute==='boolean')payload.kokushi_route=kokushiRoute;
     const ack=await this._sendControl(payload,'event_ack');
     this.stats.streamEventsPushed+=events.length;
     return ack;
@@ -397,7 +404,7 @@ export class PersistentEngineClient {
   });
  }
 
- async syncState({handId,seq=0,requests,remaining,matchContext,opponentHandConstraints,ponder=true,ponderSeconds=1.2}={}){
+ async syncState({handId,seq=0,requests,remaining,matchContext,opponentHandConstraints,kokushiRoute,ponder=true,ponderSeconds=1.2}={}){
   return this._enqueue(async()=>{
    if(this.closed)return null;
    try{
@@ -406,6 +413,7 @@ export class PersistentEngineClient {
     if(Number.isInteger(remaining))payload.remaining=remaining;
     if(matchContext)payload.match_context=matchContext;
     if(opponentHandConstraints!==undefined)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(typeof kokushiRoute==='boolean')payload.kokushi_route=kokushiRoute;
     const ack=await this._sendControl(payload,'state_sync_ack');
     this.streamHandId=handId;
     this.stats.streamSyncs++;
@@ -445,7 +453,7 @@ export class PersistentEngineClient {
   catch{return false;}
  }
 
- async decideStream({handId,seq=0,prefixRequests=null,event=null,reuseObserved=false,matchContext=null,opponentHandConstraints=null,callSearch=null,fallbackRequests=null},{signal,onPhaseStart,onPhaseEnd}={}){
+ async decideStream({handId,seq=0,prefixRequests=null,event=null,reuseObserved=false,matchContext=null,opponentHandConstraints=null,kokushiRoute,callSearch=null,fallbackRequests=null},{signal,onPhaseStart,onPhaseEnd}={}){
   return this._enqueue(async()=>{
    if(this.closed)throw new Error('Persistent engine client is closed');
    if(signal?.aborted)throw makeAbortError();
@@ -455,6 +463,7 @@ export class PersistentEngineClient {
     if((spawnedFresh||this.streamHandId!==handId)&&Array.isArray(prefixRequests)&&prefixRequests.length){
      const syncPayload={schema:1,type:'state_sync',hand_id:handId,seq,requests:prefixRequests,ponder:false};
      if(matchContext)syncPayload.match_context=matchContext;
+     if(typeof kokushiRoute==='boolean')syncPayload.kokushi_route=kokushiRoute;
      await this._sendControl(syncPayload,'state_sync_ack');
      this.streamHandId=handId;
      this.stats.streamSyncs++;
@@ -468,6 +477,7 @@ export class PersistentEngineClient {
     if(event)payload.event=event;
     if(matchContext)payload.match_context=matchContext;
     if(opponentHandConstraints)payload.opponent_hand_constraints=opponentHandConstraints;
+    if(typeof kokushiRoute==='boolean')payload.kokushi_route=kokushiRoute;
     if(callSearch)payload.call_search=callSearch;
     if(this.streamHandId!==handId&&Array.isArray(fallbackRequests))payload.requests=fallbackRequests;
     return new Promise((resolve,reject)=>{
@@ -581,9 +591,10 @@ export class PersistentEngineClient {
 }
 
 export class PersistentEnginePool {
- constructor({args=['--analyze'],controlTimeoutMs=2000}={}){
+ constructor({args=defaultEngineArgs(),controlTimeoutMs=2000,fallbackExchange=engineExchange}={}){
   this.args=args;
   this.controlTimeoutMs=controlTimeoutMs;
+  this.fallbackExchange=fallbackExchange;
   this.clients=new Map();
   this.closed=false;
   this._onProcessExit=()=>{
@@ -605,7 +616,7 @@ export class PersistentEnginePool {
  }
 
  async exchange(executable,input,options={}){
-  if(this.closed)return engineExchange(executable,input,options);
+  if(this.closed)return this.fallbackExchange(executable,input,options);
   return this.getClient(executable).exchange(input,options);
  }
 
@@ -636,8 +647,8 @@ export class PersistentEnginePool {
 
  async decideStream(executable,params,options={}){
   if(this.closed){
-   const fallbackInput={requests:params.fallbackRequests??[...(params.prefixRequests??[]),...(params.event?[params.event]:[])],match_context:params.matchContext,call_search:params.callSearch,...(params.opponentHandConstraints?{opponent_hand_constraints:params.opponentHandConstraints}:{})};
-   return engineExchange(executable,fallbackInput,options);
+   const fallbackInput={requests:params.fallbackRequests??[...(params.prefixRequests??[]),...(params.event?[params.event]:[])],match_context:params.matchContext,call_search:params.callSearch,...(params.opponentHandConstraints?{opponent_hand_constraints:params.opponentHandConstraints}:{}),...(params.kokushiRoute===true?{kokushi_route:true}:{})};
+   return this.fallbackExchange(executable,fallbackInput,options);
   }
   return this.getClient(executable).decideStream(params,options);
  }

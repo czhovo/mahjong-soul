@@ -73,8 +73,6 @@ export const firstOpenReasonLabels=Object.freeze({
  dora_pon:'碰宝牌',
  dora_chi:'吃宝牌',
  tenpai:'进听',
- three_suit_pon:'三色同刻机会',
- three_suit_chi:'三色同顺机会',
  yakuhai:'役牌刻',
  tanyao:'断幺九',
  one_suit:'一色手',
@@ -91,6 +89,10 @@ export const firstOpenReasonLabels=Object.freeze({
  four_winds:'四喜',
  three_dragons:'三元牌',
  two_live_value_pairs:'役牌机会',
+ guest_honor_pon:'碰客风',
+ // 历史日志只读回放兼容
+ three_suit_pon:'三色同刻机会',
+ three_suit_chi:'三色同顺机会',
 });
 const firstOpenReasonOrder=new Map(Object.keys(firstOpenReasonLabels).map((code,i)=>[code,i]));
 export function firstOpenReasonsText(d,{isOpen=false}={}){
@@ -292,7 +294,7 @@ export const logColors={opening:97,opponent:94,draw:92,decision:96,tenpai:95,rec
 // so macOS terminals render identical hues/luminance to Windows Terminal.
 export const campbellRgb=Object.freeze({
  31:[197,15,31],   // Red (#C50F1F)
- 91:[231,72,86],   // Bright Red (#E74856)
+ 91:[255,68,68],   // Vivid Bright Red (#FF4444) for win / ptGain
  92:[22,198,12],   // Bright Green (#16C60C)
  93:[249,241,165], // Bright Yellow (#F9F1A5)
  94:[59,120,255],  // Bright Blue (#3B78FF)
@@ -300,7 +302,7 @@ export const campbellRgb=Object.freeze({
  96:[97,214,214],  // Bright Cyan (#61D6D6)
  97:[242,242,242], // Bright White (#F2F2F2)
 });
-const campbell256=Object.freeze({31:160,91:203,92:40,93:229,94:69,95:127,96:80,97:255});
+const campbell256=Object.freeze({31:160,91:196,92:40,93:229,94:69,95:127,96:80,97:255});
 export function ansiColorSequence(code,{platform=process.platform,env=process.env,darwinMajor=null}={}){
  if(!code)return '';
  const forced=String(env?.MAJSOUL_COLOR_MODE??'').trim().toLowerCase();

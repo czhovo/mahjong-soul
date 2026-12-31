@@ -1,4 +1,5 @@
 import {computeShanten, doraFromIndicator, isRedFive, normTile, tileIndex} from '../hand-evaluator.mjs';
+import {computeSearchHealth, displayEvalCount} from '../decision-telemetry.mjs';
 
 const CN_DIGITS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 const HONORS = ['', '东', '南', '西', '北', '白', '发', '中'];
@@ -12,8 +13,6 @@ export const FIRST_OPEN_REASON_LABELS = Object.freeze({
   dora_pon: '碰宝牌',
   dora_chi: '吃宝牌',
   tenpai: '进听',
-  three_suit_pon: '三色同刻机会',
-  three_suit_chi: '三色同顺机会',
   yakuhai: '役牌刻',
   tanyao: '断幺九',
   one_suit: '一色手',
@@ -30,6 +29,10 @@ export const FIRST_OPEN_REASON_LABELS = Object.freeze({
   four_winds: '四喜',
   three_dragons: '三元牌',
   two_live_value_pairs: '役牌机会',
+  guest_honor_pon: '碰客风',
+  // 历史日志只读回放兼容
+  three_suit_pon: '三色同刻机会',
+  three_suit_chi: '三色同顺机会',
 });
 
 export const YAKUMAN_LABELS = Object.freeze({
@@ -998,6 +1001,160 @@ export function normalizeOpponentBeliefs(telemetry = null, {selfSeat = 0, player
   return {beliefActive, beliefs};
 }
 
+export function normalizeYakumanProbs(raw) {
+  if (!raw) return [];
+  const entries = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const code = String(item.code ?? item.name ?? item.yakuman ?? '').trim();
+      const p = Number(item.prob ?? item.probability ?? item.p);
+      if (code && Number.isFinite(p) && p > 0) entries.push({code, p});
+    }
+  } else if (typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw)) {
+      const code = String(k ?? '').trim();
+      const p = Number(v);
+      if (code && Number.isFinite(p) && p > 0) entries.push({code, p});
+    }
+  }
+  return entries
+    .sort((a, b) => b.p - a.p || a.code.localeCompare(b.code))
+    .map(({code, p}) => ({
+      code,
+      label: YAKUMAN_LABELS[code] ?? code,
+      probPct: Number((p <= 1 ? p * 100 : p).toFixed(2)),
+    }));
+}
+
+function bitCountSafe(mask) {
+  if (!Number.isSafeInteger(mask) || mask < 0 || mask >= 2 ** 34) return null;
+  return mask.toString(2).replaceAll('0', '').length;
+}
+
+export function normalizeSearchDiagnostics(telemetry, {elapsedMs = null, searchSeconds = null} = {}) {
+  const t = telemetry && typeof telemetry === 'object' ? telemetry : {};
+  const mainEvalCalls = Number.isSafeInteger(t.main_eval_calls) && t.main_eval_calls >= 0 ? t.main_eval_calls : null;
+  const evalCalls = Number.isSafeInteger(t.eval_calls) && t.eval_calls >= 0 ? t.eval_calls : null;
+  const nodes = Number.isSafeInteger(t.nodes) && t.nodes >= 0 ? t.nodes : null;
+  const displayEvalCalls = displayEvalCount(t);
+  const futureCallBranches = Number.isSafeInteger(t.future_call_branches) && t.future_call_branches >= 0
+    ? t.future_call_branches
+    : null;
+  const callLeafResidueEvals = Number.isSafeInteger(t.call_leaf_residue_evals) && t.call_leaf_residue_evals >= 0
+    ? t.call_leaf_residue_evals
+    : (Number.isSafeInteger(t.future_call_curve_band?.completed_leaf_curves) && t.future_call_curve_band.completed_leaf_curves >= 0
+      ? t.future_call_curve_band.completed_leaf_curves
+      : null);
+
+  const health = computeSearchHealth(t);
+  const rawSearchSec = Number.isFinite(t.search_seconds) && t.search_seconds >= 0
+    ? t.search_seconds
+    : (Number.isFinite(searchSeconds) && searchSeconds >= 0 ? searchSeconds : null);
+  const rawDecisionSec = Number.isFinite(t.decision_seconds) && t.decision_seconds >= 0 ? t.decision_seconds : null;
+
+  const rawLayers = Array.isArray(t.parallel?.layers) ? t.parallel.layers : [];
+  const totalLayerWall = rawLayers.reduce((acc, l) => (
+    Number.isFinite(l?.batch_wall_seconds) && l.batch_wall_seconds > 0 ? acc + l.batch_wall_seconds : acc
+  ), 0);
+  const denomWall = rawSearchSec && rawSearchSec > 0 ? rawSearchSec : (totalLayerWall > 0 ? totalLayerWall : null);
+
+  const layers = [];
+  let effectiveLayerWall = 0;
+  for (const l of rawLayers) {
+    if (!l || typeof l !== 'object') continue;
+    const sp = l.shared_progress_policy;
+    const ss = l.shared_shape_policy;
+    const isProgress = Boolean(sp) || /progress/i.test(String(l.kind ?? ''));
+    const isShape = Boolean(ss) || /shape/i.test(String(l.kind ?? ''));
+    if (!sp && !ss && !(Number.isFinite(l.batch_wall_seconds) && l.batch_wall_seconds >= 0.005)) continue;
+
+    const kind = sp ? 'progress' : (ss ? 'shape' : (isShape ? 'shape' : (isProgress ? 'progress' : 'other')));
+    const depth = sp?.target_progress_depth ?? ss?.target_shape_depth
+      ?? (kind === 'shape' ? l.shape_depth : l.progress_depth);
+    const published = sp?.policy_published_at_exit === true || ss?.policy_published_at_exit === true;
+    const status = l.committed === true ? 'committed' : (published ? 'partial' : 'discarded');
+    const wall = Number.isFinite(l.batch_wall_seconds) && l.batch_wall_seconds >= 0 ? l.batch_wall_seconds : null;
+    if (wall !== null && (status === 'committed' || status === 'partial')) effectiveLayerWall += wall;
+
+    let coveragePct = null;
+    if (sp && Array.isArray(sp.required_units) && Array.isArray(sp.coverage_units)) {
+      const typed = sp.required_units.filter(x => /^(own|offer):/.test(x));
+      const req = new Set(typed.length ? typed : sp.required_units);
+      if (req.size > 0) {
+        const done = new Set(sp.coverage_units.filter(x => req.has(x))).size;
+        coveragePct = Math.round((done / req.size) * 100);
+      }
+    } else if (ss && Number.isSafeInteger(ss.required_draw_mask) && Number.isSafeInteger(ss.coverage_mask)) {
+      const tot = bitCountSafe(ss.required_draw_mask);
+      if (tot && tot > 0 && ss.coverage_mask >= 0 && ss.coverage_mask < 2 ** 34) {
+        const done = (BigInt(ss.coverage_mask) & BigInt(ss.required_draw_mask)).toString(2).replaceAll('0', '').length;
+        coveragePct = Math.round((done / tot) * 100);
+      }
+    }
+
+    const prefix = kind === 'progress' ? '进张' : (kind === 'shape' ? '形变' : String(l.kind ?? '层'));
+    const label = Number.isInteger(depth) ? `${prefix} D${depth}` : prefix;
+    layers.push({
+      kind,
+      label,
+      depth: Number.isInteger(depth) ? depth : null,
+      status,
+      wallSeconds: wall !== null ? Number(wall.toFixed(3)) : null,
+      sharePct: wall !== null && denomWall ? Number(Math.min(100, (wall / denomWall) * 100).toFixed(1)) : null,
+      coveragePct,
+    });
+  }
+
+  let committedWorkRatioPct = Number.isFinite(t.committed_work_ratio) && t.committed_work_ratio >= 0
+    ? Number(Math.min(100, (t.committed_work_ratio <= 1 ? t.committed_work_ratio * 100 : t.committed_work_ratio)).toFixed(1))
+    : null;
+  if (committedWorkRatioPct === null && totalLayerWall > 0) {
+    committedWorkRatioPct = Number(Math.min(100, (effectiveLayerWall / totalLayerWall) * 100).toFixed(1));
+  }
+
+  const yakumanProbs = normalizeYakumanProbs(t.selected_yakuman_probs);
+  const cpuRealizationPct = health.cpuRealization !== null
+    ? Number((health.cpuRealization * 100).toFixed(1))
+    : null;
+  const effectiveParallelism = health.effectiveParallelism !== null
+    ? Number(health.effectiveParallelism.toFixed(2))
+    : null;
+  const nonSearchOverheadSeconds = health.nonSearchOverheadSeconds !== null
+    ? Number(health.nonSearchOverheadSeconds.toFixed(3))
+    : null;
+
+  const hasDetails = Boolean(
+    displayEvalCalls !== null || nodes !== null || futureCallBranches !== null || callLeafResidueEvals !== null
+    || layers.length > 0 || cpuRealizationPct !== null || effectiveParallelism !== null
+    || nonSearchOverheadSeconds !== null || yakumanProbs.length > 0,
+  );
+
+  return {
+    displayEvalCalls,
+    mainEvalCalls,
+    evalCalls,
+    nodes,
+    futureCallBranches,
+    callLeafResidueEvals,
+    decisionSeconds: rawDecisionSec !== null ? Number(rawDecisionSec.toFixed(3)) : null,
+    searchSeconds: rawSearchSec !== null ? Number(rawSearchSec.toFixed(3)) : null,
+    elapsedMs: Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : null,
+    exitReason: t.exit_reason ?? null,
+    budgetId: t.budget_id ?? null,
+    version: t.version ?? null,
+    progressLayer: t.layer_completion?.progress ?? null,
+    shapeLayer: t.layer_completion?.shape ?? null,
+    layers,
+    committedWorkRatioPct,
+    cpuRealizationPct,
+    effectiveParallelism,
+    nonSearchOverheadSeconds,
+    yakumanProbs,
+    hasDetails,
+  };
+}
+
 export function buildLiveThoughtPayload({
   decision,
   frame = null,
@@ -1182,6 +1339,11 @@ export function buildLiveThoughtPayload({
     players,
   });
 
+  const search = normalizeSearchDiagnostics(telemetry, {
+    elapsedMs: decision?.elapsedMs ?? null,
+    searchSeconds: decision?.searchSeconds ?? null,
+  });
+
   return {
     response,
     actionMeta: parseActionMeta(response),
@@ -1202,6 +1364,7 @@ export function buildLiveThoughtPayload({
     shanten: handProfile.shanten,
     firstOpenReasons,
     yakumanNames,
+    yakumanProbs: search.yakumanProbs,
     beliefActive,
     opponentBeliefs,
     expectedLoss: Number.isFinite(telemetry.selected_current_expected_loss)
@@ -1222,17 +1385,7 @@ export function buildLiveThoughtPayload({
     handProfile,
     actionOffers,
     table,
-    search: {
-      nodes: Number.isSafeInteger(telemetry.nodes) ? telemetry.nodes : null,
-      evalCalls: Number.isSafeInteger(telemetry.eval_calls) ? telemetry.eval_calls : null,
-      decisionSeconds: Number.isFinite(telemetry.decision_seconds) ? Number(telemetry.decision_seconds.toFixed(2)) : null,
-      elapsedMs: Number.isFinite(decision?.elapsedMs) ? Math.round(decision.elapsedMs) : null,
-      exitReason: telemetry.exit_reason ?? null,
-      budgetId: telemetry.budget_id ?? null,
-      version: telemetry.version ?? null,
-      progressLayer: telemetry.layer_completion?.progress ?? null,
-      shapeLayer: telemetry.layer_completion?.shape ?? null,
-    },
+    search,
     monologue,
     waits: normalizedWaits,
   };

@@ -169,6 +169,92 @@ def _read_exposed_melds(faces,rejected,expected_count):
         g=matches[0];g['kind']='BUGANG';g['tiles'].append(faces[a]['tile']);g['centers'].append(faces[a]['center'])
     return result
 
+def _extract_partial_exposed_melds(faces):
+    """Extract unambiguous complete meld groups even when another meld in the same band is missing faces.
+
+    Does NOT rely on blank gaps between adjacent melds: adjacent melds sit back-to-back.
+    Instead, finds all maximum-coverage non-overlapping legal meld sets (allowing broken/missing
+    tiles to be skipped) and returns only groups present identically in every optimal solution.
+    """
+    if len(faces)<3 or len(faces)>16:return []
+    # Pair stacked BUGANG upper tiles onto their lower sideways base tile first.
+    sideways=[]
+    for i,t in enumerate(faces):
+        edge=np.asarray(t['corners'][1])-np.asarray(t['corners'][0])
+        if abs(edge[1])>2*abs(edge[0]):sideways.append(i)
+    stacked_on={}
+    upper_indices=set()
+    for i in sideways:
+        for j in sideways:
+            if i==j or i in upper_indices or j in stacked_on:continue
+            a,b=faces[i],faces[j]
+            sizes=[np.ptp(np.asarray(t['corners']),axis=0) for t in (a,b)]
+            width=min(s[0] for s in sizes);height=max(s[1] for s in sizes)
+            if normalized(a['tile'])==normalized(b['tile']) and abs(a['center'][0]-b['center'][0])<=.6*width and .8*height<=b['center'][1]-a['center'][1]<=2.2*height:
+                stacked_on[j]=a
+                upper_indices.add(i)
+    base=[t for i,t in enumerate(faces) if i not in upper_indices]
+    base_map={id(faces[j]):a for j,a in stacked_on.items()}
+    ordered=sorted(base,key=lambda t:t['center'][0])
+    n=len(ordered)
+    if n<3:return []
+
+    def contiguous_group(slice_tiles):
+        for a,b in zip(slice_tiles,slice_tiles[1:]):
+            aw=float(np.ptp(np.asarray(a['corners'])[:,0]))
+            bw=float(np.ptp(np.asarray(b['corners'])[:,0]))
+            if float(b['center'][0])-float(a['center'][0])>max(2.1*max(aw,bw),1.0):
+                return False
+        return True
+
+    def parse_slice(i,size):
+        sub=ordered[i:i+size]
+        if not contiguous_group(sub):return None
+        res=read_melds(sub,[],1,'self')
+        if not res['complete'] or len(res['groups'])!=1:return None
+        g=dict(res['groups'][0])
+        g['tiles']=list(g['tiles']);g['centers']=list(g['centers'])
+        called_tile=sub[g['calledIndex']]
+        if g['kind']=='PENG' and id(called_tile) in base_map:
+            up=base_map[id(called_tile)]
+            g['kind']='BUGANG';g['tiles'].append(up['tile']);g['centers'].append(up['center'])
+        return g
+
+    valid_at=[[] for _ in range(n)]
+    for i in range(n):
+        for size in (3,4):
+            if i+size<=n:
+                g=parse_slice(i,size)
+                if g is not None:valid_at[i].append((size,g))
+
+    best_score=(-1,-1)
+    best_solutions=[]
+    def search(idx,chosen,covered):
+        nonlocal best_score,best_solutions
+        rem=n-idx
+        if covered+rem<best_score[0]:return
+        if idx==n:
+            score=(covered,len(chosen))
+            if score>best_score:
+                best_score=score;best_solutions=[list(chosen)]
+            elif score==best_score:
+                best_solutions.append(list(chosen))
+            return
+        if len(chosen)<4:
+            for size,g in valid_at[idx]:
+                chosen.append((idx,size,g))
+                search(idx+size,chosen,covered+len(g['tiles']))
+                chosen.pop()
+        search(idx+1,chosen,covered)
+
+    search(0,[],0)
+    if best_score[0]<=0 or not best_solutions:return []
+    sig=lambda item:(item[0],item[1],item[2]['kind'],tuple(item[2]['tiles']),item[2]['calledIndex'],item[2]['fromRelative'])
+    common=set(sig(item) for item in best_solutions[0])
+    for sol in best_solutions[1:]:
+        common&=set(sig(item) for item in sol)
+    return [item[2] for item in best_solutions[0] if sig(item) in common]
+
 def read_visible_melds(faces,rejected,expected_count,position='self',image=None):
     # Check backs in the original seat geometry, before rotating the faces.
     kongs=concealed_kongs(image,faces,position) if image is not None else []
@@ -177,8 +263,11 @@ def read_visible_melds(faces,rejected,expected_count,position='self',image=None)
         rest=[tile for i,tile in enumerate(faces) if i not in used]
         count=None if expected_count is None else expected_count-len(kongs)
         result=read_visible_melds(rest,rejected,count,position)
-        if not result['complete']:return result
         for group in kongs:group.pop('face_indices')
+        if not result['complete']:
+            partial=list(result.get('partial_groups') or [])+kongs
+            if partial:result={**result,'partial_groups':partial}
+            return result
         groups=result['groups']+kongs
         from collections import Counter
         copies=Counter(normalized(tile) for group in groups for tile in group['tiles'])
@@ -187,7 +276,12 @@ def read_visible_melds(faces,rejected,expected_count,position='self',image=None)
         axis=1 if position in ('left','right') else 0
         groups.sort(key=lambda g:np.mean([c[axis] for c in g['centers']]),reverse=position in ('right','opposite'))
         return {**result,'groups':groups}
-    if position=='self':return _read_exposed_melds(faces,rejected,expected_count)
+    if position=='self':
+        result=_read_exposed_melds(faces,rejected,expected_count)
+        if not result['complete']:
+            partial=_extract_partial_exposed_melds(faces)
+            if partial:result={**result,'partial_groups':partial}
+        return result
     transforms={'right':lambda x,y:(-y,x),'opposite':lambda x,y:(-x,-y),'left':lambda x,y:(y,-x)}
     inverse={'right':lambda x,y:[y,-x],'opposite':lambda x,y:[-x,-y],'left':lambda x,y:[-y,x]}
     transform=transforms[position]
@@ -196,6 +290,11 @@ def read_visible_melds(faces,rejected,expected_count,position='self',image=None)
     result=_read_exposed_melds(rotated,rejected,expected_count)
     for group in result['groups']:
         group['centers']=[inverse[position](*c) for c in group['centers']]
+    if not result['complete']:
+        partial=_extract_partial_exposed_melds(rotated)
+        for group in partial:
+            group['centers']=[inverse[position](*c) for c in group['centers']]
+        if partial:result={**result,'partial_groups':partial}
     return result
 
 

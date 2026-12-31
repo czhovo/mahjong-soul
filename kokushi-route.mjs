@@ -18,23 +18,132 @@ export function kokushiDiscards(hand){
  });
 }
 
-function impossible(frame,hand){
- const c=counts(hand),outside=new Map();
- const add=t=>outside.set(t,(outside.get(t)??0)+1);
- for(const p of GAME.positions){
-  const r=frame.rivers?.[p];
-  if(r?.complete)for(const t of r.tiles)if(t.color?.verified&&!t.tracking)add(t.tile);
-  const m=p==='self'?frame.own_melds:frame.opponent_melds?.[p];
-  if(m?.complete)for(const g of m.groups)for(const tile of g.tiles)add(tile.tile??tile);
-  const north=frame.kita?.[p]?.count;
-  if(Number.isInteger(north)&&north>=0&&north<=4)for(let n=0;n<north;n++)add('Z4');
+function ownDiscardCount(frame,history,seat){
+ let confirmed=0;
+ if(Array.isArray(history)&&Number.isInteger(seat)){
+  for(const r of history){
+   const w=(r?.state??'').trim().split(/\s+/);
+   if(w[0]==='0'){confirmed=0;continue;}
+   if(w[0]==='3'&&Number(w[1])===seat&&(w[2]==='PLAY'||w[2]==='LIZHI'))confirmed++;
+  }
  }
- if(frame.dora?.complete)for(const t of frame.dora.tiles)add(t.tile??t);
+ const river=frame?.rivers?.self;
+ const riverCount=river?.complete&&Array.isArray(river.tiles)?river.tiles.length:0;
+ return Math.max(confirmed,riverCount);
+}
+
+function hasOwnMeld(frame,history,seat){
+ if(frame?.own_melds?.complete&&Array.isArray(frame.own_melds.groups)&&frame.own_melds.groups.length>0)return true;
+ if(Array.isArray(history)&&Number.isInteger(seat)){
+  let open=false;
+  for(const r of history){
+   const w=(r?.state??'').trim().split(/\s+/);
+   if(w[0]==='0'){open=false;continue;}
+   if(w[0]==='3'&&Number(w[1])===seat&&['CHI','PENG','GANG','ANGANG'].includes(w[2]))open=true;
+  }
+  if(open)return true;
+ }
+ return false;
+}
+
+function hasOpponentDefenseThreat(frame,history,seat){
+ // 1) Visual check on frame (opponent riichi or >=3 exposed/declared melds; kita is excluded).
+ if(frame){
+  for(const p of GAME.opponents){
+   if(frame.rivers?.[p]?.tiles?.some(t=>t?.sideways===true))return true;
+   if(frame.round?.riichi?.[p]===true||frame.riichi?.[p]===true)return true;
+   const melds=frame.opponent_melds?.[p];
+   if(Array.isArray(melds?.groups)&&melds.groups.length>=3)return true;
+  }
+ }
+ // 2) History check (opponent LIZHI or >=3 melds from CHI/PENG/GANG/ANGANG; BUGANG and KITA do not add meld count).
+ if(Array.isArray(history)){
+  const meldCounts=new Map();
+  let oppRiichi=false;
+  for(const r of history){
+   const w=(r?.state??'').trim().split(/\s+/);
+   if(w[0]==='0'){meldCounts.clear();oppRiichi=false;continue;}
+   if(w[0]!=='3')continue;
+   const actor=Number(w[1]);
+   if(!Number.isInteger(actor)||actor===seat)continue;
+   if(w[2]==='LIZHI'){oppRiichi=true;continue;}
+   if(w[2]==='CHI'||w[2]==='PENG'||w[2]==='GANG'||w[2]==='ANGANG'){
+    meldCounts.set(actor,(meldCounts.get(actor)??0)+1);
+   }
+  }
+  if(oppRiichi)return true;
+  for(const n of meldCounts.values())if(n>=3)return true;
+ }
+ return false;
+}
+
+function outsideFromHistory(history,seat){
+ const outside=new Map();
+ const add=t=>{if(t)outside.set(t,(outside.get(t)??0)+1);};
+ if(!Array.isArray(history))return outside;
+ let snapshotDora=[],eventDora=[],lastDiscard=null;
+ for(const r of history){
+  const w=(r?.state??'').trim().split(/\s+/);
+  if(w[0]==='0'){outside.clear();snapshotDora=[];eventDora=[];lastDiscard=null;continue;}
+  if(typeof r?.doraIndicators==='string'){
+   const list=r.doraIndicators.trim().split(/\s+/).filter(Boolean);
+   if(list.length>=snapshotDora.length)snapshotDora=list;
+  }
+  if(w[0]==='DORA'){if(w[1])eventDora.push(w[1]);continue;}
+  if(w[0]!=='3')continue;
+  const kind=w[2];
+  if(kind==='PLAY'||kind==='LIZHI'){add(w[3]);lastDiscard=w[3]||null;}
+  else if(kind==='KITA'){add(w[3]||'Z4');}
+  else if(kind==='CHI'||kind==='PENG'){
+   // Called tile was already counted when discarded; add the 2 concealed meld tiles + optional post-call discard.
+   add(w[4]);add(w[5]);
+   if(w[6]){add(w[6]);lastDiscard=w[6];}else{lastDiscard=null;}
+  }else if(kind==='GANG'){
+   if(w[4]){add(w[4]);add(w[5]);add(w[6]);}
+   else{const gt=w[3]||lastDiscard;for(let i=0;i<3;i++)add(gt);}
+   lastDiscard=null;
+  }else if(kind==='ANGANG'){
+   if(Number(w[1])!==seat){for(let i=0;i<4;i++)add(w[3]);}
+   lastDiscard=null;
+  }else if(kind==='BUGANG'){
+   add(w[3]);
+   lastDiscard=null;
+  }
+ }
+ // Use the longest observed dora indicator snapshot (or initial indicator + DORA events) once.
+ const doraList=snapshotDora.length>=eventDora.length?snapshotDora:eventDora;
+ for(const t of doraList)add(t);
+ return outside;
+}
+
+function impossible(frame,hand,history=null,seat=null){
+ const c=counts(hand);
+ let outside;
+ if(frame){
+  outside=new Map();
+  const add=t=>outside.set(t,(outside.get(t)??0)+1);
+  for(const p of GAME.positions){
+   const r=frame.rivers?.[p];
+   if(r?.complete)for(const t of r.tiles)if(t.color?.verified&&!t.tracking)add(t.tile);
+   const m=p==='self'?frame.own_melds:frame.opponent_melds?.[p];
+   if(m?.complete)for(const g of m.groups)for(const tile of g.tiles)add(tile.tile??tile);
+   const north=frame.kita?.[p]?.count;
+   if(Number.isInteger(north)&&north>=0&&north<=4)for(let n=0;n<north;n++)add('Z4');
+  }
+  if(frame.dora?.complete)for(const t of frame.dora.tiles)add(t.tile??t);
+  // Merge history-only dead tiles when frame lacks river/dora visibility.
+  if(Array.isArray(history)){
+   const histOut=outsideFromHistory(history,seat);
+   for(const [t,n] of histOut)if(n>(outside.get(t)??0))outside.set(t,n);
+  }
+ }else{
+  outside=outsideFromHistory(history,seat);
+ }
  // Do not count a currently offered winning tile as an inaccessible fourth copy.
- if(frame.controls?.RONG||frame.controls?.TSUMO||frame.controls?.HU)return false;
+ if(frame?.controls?.RONG||frame?.controls?.TSUMO||frame?.controls?.HU)return false;
  if(orphans.some((t,i)=>!c[i]&&(outside.get(t)??0)>=4))return true;
  if(!c.some(n=>n>=2)&&orphans.every(t=>(outside.get(t)??0)>=3))return true;
- const wall=frame.round?.remaining;
+ const wall=frame?.round?.remaining;
  if(Number.isInteger(wall?.value)&&!wall.estimated){
   const needed=14-progress(c);
   if(needed>0&&(hand.length===14?needed>wall.value:(needed>1&&needed>wall.value)))return true;
@@ -45,25 +154,44 @@ function impossible(frame,hand){
 export class KokushiRoute {
  active=false;
  openingTrial='unused';
- observe(frame,session){
-  const id=roundIdentity(frame);
-  if(id){
-   const key=JSON.stringify(id);
-   if(this.key&&this.key!==key){
-    this.active=false;this.finished=false;this.toggleAt=null;this.openingTrial='unused';
-   }
-   this.key=key;
+ _syncRoundKey(frame){
+  const id=frame?roundIdentity(frame):null;
+  if(!id)return null;
+  const key=JSON.stringify(id);
+  if(this.key&&this.key!==key){
+   this.active=false;this.finished=false;this.toggleAt=null;this.openingTrial='unused';
   }
-  if(this.finished||!frame.hand?.complete||frame.hand.rejected?.length)return;
-  if(frame.own_melds?.complete&&frame.own_melds.groups.length>0){
-   this.active=false;this.finished=true;return;
+  this.key=key;
+  return id;
+ }
+ _evaluate({frame=null,hand=null,history=null,seat=null,checkThird=false}={}){
+  if(this.finished){this.active=false;return false;}
+  if(hasOwnMeld(frame,history,seat)){
+   this.active=false;this.finished=true;return false;
   }
-  const hand=frame.hand.tiles.map(t=>t.tile);
-  if(![13,14].includes(hand.length))return;
+  if(!Array.isArray(hand)||![13,14].includes(hand.length))return this.active;
   const kinds=orphans.filter(t=>hand.includes(t)).length;
-  if(kinds>=10){
-   this.active=true;this.openingTrial='closed';
-  }else if(this.openingTrial==='unused'&&kinds===9){
+  // 1) Permanent termination (dead wait / no pair possible / insufficient wall)
+  if((this.active||kinds>=10)&&impossible(frame,hand,history,seat)){
+   this.active=false;this.finished=true;return false;
+  }
+  // 2) Reversible defense release: after 6 own discards, exactly 10 orphan kinds,
+  //    and at least one opponent has riichi or >=3 melds (excluding sanma kita / bugang double-count).
+  if(kinds===10&&ownDiscardCount(frame,history,seat)>=6&&hasOpponentDefenseThreat(frame,history,seat)){
+   this.active=false;
+   this.openingTrial='closed';
+   return false;
+  }
+  // 3) >=11 kinds locks (or re-locks after defense release) whenever not permanently impossible.
+  if(kinds>=11){
+   this.active=true;this.openingTrial='closed';return true;
+  }
+  // 4) 10 kinds without defense release condition locks the route.
+  if(kinds===10){
+   this.active=true;this.openingTrial='closed';return true;
+  }
+  // 5) Opening 9-kind trial and 3-draw expiration.
+  if(this.openingTrial==='unused'&&kinds===9&&frame){
    const opening=frame.controls?.KYUSHU||nineTerminalsOpening(frame)===true||
     (hand.length===13&&GAME.positions.every(p=>{
      const meld=p==='self'?frame.own_melds:frame.opponent_melds?.[p];
@@ -71,15 +199,32 @@ export class KokushiRoute {
     }));
    if(opening){this.active=true;this.openingTrial='pending';}
   }
-  if(this.openingTrial==='pending'&&hand.length===14&&
-     (frame.round?.turn?.position==='self'||frame.hand.phase==='discard'||frame.controls?.KITA)){
-   const sameHand=id&&session?.discardObservation&&
-    this.key===JSON.stringify(roundIdentity(session.discardObservation));
-   this.checkThirdDraw(frame,sameHand?session.requests:[],session?.seat);
+  if(this.openingTrial==='pending'&&checkThird){
+   this.checkThirdDraw(frame,history,seat,hand);
   }
-  if(this.active&&impossible(frame,hand)){
+  if(this.openingTrial==='closed'&&kinds<10){
+   this.active=false;
+  }
+  if(this.active&&impossible(frame,hand,history,seat)){
    this.active=false;this.finished=true;
   }
+  return this.active;
+ }
+ observe(frame,session){
+  const id=this._syncRoundKey(frame);
+  if(this.finished||!frame?.hand?.complete||frame.hand.rejected?.length)return;
+  const hand=frame.hand.tiles.map(t=>t.tile);
+  const sameHand=Boolean(id&&session?.discardObservation&&
+   this.key===JSON.stringify(roundIdentity(session.discardObservation)));
+  const history=sameHand?session.requests:null;
+  const seat=sameHand?session?.seat:null;
+  const checkThird=hand.length===14&&
+   (frame.round?.turn?.position==='self'||frame.hand.phase==='discard'||Boolean(frame.controls?.KITA));
+  this._evaluate({frame,hand,history,seat,checkThird});
+ }
+ syncDecision({frame=null,hand=null,history=null,seat=null,ownDraw=false}={}){
+  this._syncRoundKey(frame);
+  return this._evaluate({frame,hand,history,seat,checkThird:ownDraw&&Array.isArray(hand)&&hand.length===14});
  }
  checkThirdDraw(frame,history,seat,verifiedHand){
   if(this.openingTrial!=='pending')return;
@@ -88,14 +233,7 @@ export class KokushiRoute {
   }
   // Each completed discard starts the next regular draw. Replacement draws
   // and retries add no discard; a called-away discard remains in the ledger.
-  const river=frame?.rivers?.self;
-  let confirmed=0;
-  for(const r of history??[]){
-   const w=(r?.state??'').trim().split(/\s+/);
-   if(w[0]==='0'){confirmed=0;continue;}
-   if(w[0]==='3'&&Number(w[1])===seat&&(w[2]==='PLAY'||w[2]==='LIZHI'))confirmed++;
-  }
-  if(confirmed>=3||(river?.complete&&river.tiles.length>=3)){
+  if(ownDiscardCount(frame,history,seat)>=3){
    this.active=false;this.openingTrial='closed';
   }
  }
@@ -109,7 +247,7 @@ export class KokushiRoute {
   }
   return true;
  }
- filter(actions,hand,event){
+ filter(actions,hand,event,{kitaAllowed=true}={}){
   if(!this.active||event.observedCallBeforeDiscard)return actions;
   const state=(event.state??'').trim();
   const own=state.startsWith('2 ');
@@ -124,7 +262,7 @@ export class KokushiRoute {
   };
   const filtered=actions.flatMap(action=>{
    const kind=action.trim().split(/\s+/)[0];
-   if(kind==='KITA'&&GAME.sanma&&hand.filter(t=>t==='Z4').length>1)return [action];
+   if(kind==='KITA'&&GAME.sanma&&kitaAllowed&&hand.filter(t=>t==='Z4').length>1)return [action];
    if(kind!=='PLAY')return [];
    const tiles=allowed(action,discards);
    return tiles.length?[[kind,...tiles].join(' ')]:[];

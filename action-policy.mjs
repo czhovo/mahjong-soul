@@ -249,6 +249,7 @@ export function decisionPolicy(event,context,seat,frame,history,hand,route){
  }
  const stockUsed=kans+northCount;
  if(route){
+  route.syncDecision?.({frame,hand,history,seat,ownDraw});
   const drawForRoute=ownDraw?stateWords[1]:null;
   const kitaAllowedForRoute=!GAME.sanma?false:(hand.includes('Z4')&&!(Number.isInteger(rest)&&rest<1)&&stockUsed<8&&(!locked||drawForRoute==='Z4'));
   actions=route.filter(actions,hand,event,{kitaAllowed:kitaAllowedForRoute});

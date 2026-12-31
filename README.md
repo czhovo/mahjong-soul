@@ -1,8 +1,8 @@
-# Mahjong Soul Controller (Tingfeng v19)
+# Mahjong Soul Controller (Tingfeng v21)
 
-Automated visual recognition and input controller for the Windows Steam client of Mahjong Soul (`interface v19`, `recognize v9`, `execute v4`). It observes visible table state, maintains public event and hand ledgers incrementally, filters legal actions according to game rules, queries persistent streaming decision engines with cross-decision caching and interruptible pondering, and executes and verifies actions fully in the background. Supports both 4-player (Yonma) and 3-player (Sanma) tables, East and South (Hanchan) match modes, two-stage call/discard, first-open call reason reporting, call-wait inference, automatic win after Riichi, automatic Kita in Sanma, silent background UI activation, `Ctrl+S` stop-after-match toggle, Windows toast notifications, multi-window selection, battery power notice, blocked-stall auto-restart, post-match auto-rematch flows, and a local Web UI dashboard (`ui.mjs` / `launch-ui.cmd`).
+Automated visual recognition and input controller for the Windows Steam client of Mahjong Soul (`interface v21`, `recognize v9`, `execute v4`). It observes visible table state, maintains public event and hand ledgers incrementally, filters legal actions according to game rules, queries persistent streaming decision engines with cross-decision caching and interruptible pondering, and executes and verifies actions fully in the background. Supports both 4-player (Yonma) and 3-player (Sanma) tables, East and South (Hanchan) match modes, two-stage call/discard, first-open call reason reporting, call-wait inference, automatic win after Riichi, automatic Kita in Sanma, silent background UI activation, `Ctrl+S` stop-after-match toggle, Windows toast notifications, multi-window selection, battery power notice, blocked-stall auto-restart, post-match auto-rematch flows, and a local Web UI dashboard (`ui.mjs` / `launch-ui.cmd`).
 
-4-player matches use **Tingfeng v136** and 3-player matches use **Tingyuan v39**, each with 5.5s / 3.5s / 2.2s time budgets. **This repository contains no engine source code and no engine binaries.** Prebuilt Windows x64 engine binaries are distributed via [GitHub Releases](https://github.com/czhovo/mahjong-soul/releases) and are downloaded and SHA-256 verified automatically by `setup.ps1`. `wgc-capture.cpp` provides the Windows Graphics Capture implementation for the controller.
+4-player matches use **Tingfeng v141** and 3-player matches use **Tingyuan v44**, each with 5.5s / 3.5s / 2.2s time budgets. **This repository contains no engine source code and no engine binaries.** Prebuilt Windows x64 engine binaries are distributed via [GitHub Releases](https://github.com/czhovo/mahjong-soul/releases) and are downloaded and SHA-256 verified automatically by `setup.ps1`. `wgc-capture.cpp` provides the Windows Graphics Capture implementation for the controller.
 
 Nickname matching is built in using runtime in-memory glyph capture from the lobby or table; no personal nickname templates, personal screenshots, or startup calibration fixtures are included in this repository.
 
@@ -14,10 +14,10 @@ Requirements: Windows 10 1903+, Node.js 22+, Windows x64 Python 3.12, and the St
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-For offline or manual engine installation, download `mahjong-soul-engines-v136-v39-windows-x64.zip` from [Releases](https://github.com/czhovo/mahjong-soul/releases) and pass `-EngineZip`:
+For offline or manual engine installation, download `mahjong-soul-engines-v141-v44-windows-x64.zip` from [Releases](https://github.com/czhovo/mahjong-soul/releases) and pass `-EngineZip`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\setup.ps1 -EngineZip .\mahjong-soul-engines-v136-v39-windows-x64.zip
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -EngineZip .\mahjong-soul-engines-v141-v44-windows-x64.zip
 ```
 
 Generate and install the coded tile skin from your local game files, then start the controller via CLI or launch the local Web UI dashboard:

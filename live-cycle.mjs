@@ -523,9 +523,16 @@ export class LiveCycle {
          frame.hand.tiles.length===14-3*frame.own_melds.groups.length&&
          !frame.selection?.verified&&!frame.call_choices?.verified){
         this.session.reconcileVisibleHand(frame.hand.tiles.map(t=>t.tile).slice(0,-1),{frameId:frame.id});
+        // A stale non-draw snapshotEvent (e.g. a reaction window that ended right as we drew)
+        // must not survive hand reconciliation and re-trigger VISIBLE_HAND_CONFLICT.
+        this.snapshotEvent=null;
         // One same-frame current-state pass; no recursive historical retry.
         this.currentOnly=true;
-        try{return await this.stepOnce(frame);}finally{this.currentOnly=false;}
+        try{return await this.stepOnce(frame);}
+        catch(retryError){
+          if(!['VISIBLE_HAND_CONFLICT','COMMITTED_PREFIX_CONFLICT'].includes(retryError.code))throw retryError;
+          error=retryError;
+        }finally{this.currentOnly=false;}
       }
       // observeVerified validates atomically; the decision path also rolls
       // back its public prefix. Preserve committed history and any sent input.
@@ -1204,7 +1211,22 @@ export class LiveCycle {
     let span,publicMode=!!this.publicFrame,usedCurrentHandDecision=false;
     if(this.publicFrame)this.publicFrame=repairAnchorEvidence(this.publicFrame,frame);
     if(this.anchor?.before)this.anchor.before=repairAnchorEvidence(this.anchor.before,frame);
-    const visibleTurn=!pendingManualDecision&&!recoveredPon&&frame.hand.tiles.length===14-3*frame.own_melds.groups.length&&!this.kongDraw&&!this.opening&&!this.snapshotEvent
+    // If snapshot recovery captured an opponent reaction window (non-draw snapshotEvent)
+    // but the game already advanced to our 14-tile draw frame without reaction buttons,
+    // commit the expired opponent discard against the 13-tile base hand and drop snapshotEvent
+    // so visibleTurn can immediately decide our draw instead of crashing on 13 vs 14 hand mismatch.
+    if(this.snapshotEvent&&!this.snapshotEvent.state?.startsWith('2 ')&&
+       frame.hand?.complete&&!frame.hand.rejected?.length&&frame.own_melds?.complete&&
+       frame.hand.tiles.length===14-3*frame.own_melds.groups.length&&
+       !frame.controls?.PASS&&!Object.keys(frame.controls??{}).some(k=>['CHI','PENG','GANG','RON','RONG','HU'].includes(k))){
+      const baseHand=frame.hand.tiles.slice(0,-1).map(t=>t.tile);
+      try{
+        session.observeVerified({verified:true,requests:[this.snapshotEvent]},baseHand);
+        await this.record({kind:'public_events',frame:frame.id,requests:[this.snapshotEvent]});
+      }catch{}
+      this.snapshotEvent=null;
+    }
+    const visibleTurn=!pendingManualDecision&&!recoveredPon&&frame.hand.tiles.length===14-3*frame.own_melds.groups.length&&!this.kongDraw&&!this.opening&&(!this.snapshotEvent||this.currentOnly)
       ?currentDecision(session,this.publicFrame??this.anchor.before,frame,recentObservation,{consumed:publicMode?[]:this.consumed,publicMode}):null;
     if(pendingManualDecision){span={requests:[pendingManualDecision.event],verified:true};publicMode=true;}
     else if(recoveredPon){span={requests:[recoveredPon],verified:true};publicMode=true;}
